@@ -1,77 +1,93 @@
+
 """
-Вспомогательные функции: логирование, работа с путями, утилиты.
+Вспомогательные функции проекта:
+логирование, создание директорий и форматирование времени.
 """
 
 import logging
-from pathlib import Path
 from datetime import datetime
+from pathlib import Path
 
 from config import LOGS_DIR
 
 
-def setup_logger(well_id: str, name: str = 'app') -> logging.Logger:
+def setup_logger(well_id: str, name: str = "app") -> logging.Logger:
     """
-    Создаёт и настраивает логгер для конкретной скважины и этапа обработки.
+    Создаёт отдельный логгер для каждой скважины и модуля.
 
-    Args:
-        well_id: ID скважины.
-        name: Имя логгера.
-
-    Returns:
-        Настроенный объект logging.Logger.
+    Например:
+    617_data_loader
+    617_detector
+    618_data_loader
     """
     LOGS_DIR.mkdir(parents=True, exist_ok=True)
-    log_file = LOGS_DIR / f'{well_id}_{name}.log'
 
-    logger = logging.getLogger(name)
+    logger_name = f"{well_id}_{name}"
+    logger = logging.getLogger(logger_name)
+
+    if logger.handlers:
+        return logger
+
     logger.setLevel(logging.DEBUG)
+    logger.propagate = False
 
-    # Очищаем хендлеры, если логгер уже был создан
-    logger.handlers.clear()
+    log_file = LOGS_DIR / f"{well_id}_{name}.log"
 
-    # File handler
-    fh = logging.FileHandler(log_file, encoding='utf-8', mode='a')
-    fh.setLevel(logging.DEBUG)
-    fmt = logging.Formatter('%(asctime)s [%(levelname)s] %(message)s',
-                            datefmt='%Y-%m-%d %H:%M:%S')
-    fh.setFormatter(fmt)
-    logger.addHandler(fh)
+    formatter = logging.Formatter(
+        "%(asctime)s [%(levelname)s] %(message)s",
+        datefmt="%Y-%m-%d %H:%M:%S",
+    )
 
-    # Console handler
-    ch = logging.StreamHandler()
-    ch.setLevel(logging.INFO)
-    ch.setFormatter(fmt)
-    logger.addHandler(ch)
+    file_handler = logging.FileHandler(
+        log_file,
+        encoding="utf-8",
+        mode="a",
+    )
+    file_handler.setLevel(logging.DEBUG)
+    file_handler.setFormatter(formatter)
+
+    console_handler = logging.StreamHandler()
+    console_handler.setLevel(logging.INFO)
+    console_handler.setFormatter(formatter)
+
+    logger.addHandler(file_handler)
+    logger.addHandler(console_handler)
 
     return logger
 
 
 def ensure_dir(path: Path) -> Path:
-    """Гарантирует, что директория существует. Создаёт при необходимости."""
+    """Создаёт директорию, если она отсутствует."""
+    path = Path(path)
     path.mkdir(parents=True, exist_ok=True)
     return path
 
 
 def format_duration(td) -> str:
-    """Форматирует timedelta в читаемую строку (дни, часы, минуты, секунды)."""
+    """Преобразует длительность в читаемый формат."""
     total_seconds = int(td.total_seconds())
+
     days, remainder = divmod(total_seconds, 86400)
     hours, remainder = divmod(remainder, 3600)
     minutes, seconds = divmod(remainder, 60)
 
     parts = []
-    if days:
-        parts.append(f'{days}д')
-    if hours:
-        parts.append(f'{hours}ч')
-    if minutes:
-        parts.append(f'{minutes}м')
-    if seconds or not parts:
-        parts.append(f'{seconds}с')
 
-    return ' '.join(parts)
+    if days:
+        parts.append(f"{days}д")
+
+    if hours:
+        parts.append(f"{hours}ч")
+
+    if minutes:
+        parts.append(f"{minutes}м")
+
+    if seconds or not parts:
+        parts.append(f"{seconds}с")
+
+    return " ".join(parts)
 
 
 def timestamp_now() -> str:
-    """Возвращает текущую метку времени в формате строки."""
-    return datetime.now().strftime('%Y-%m-%d %H:%M:%S')
+    """Возвращает текущее время в текстовом формате."""
+    return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
