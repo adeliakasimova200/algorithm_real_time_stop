@@ -1,293 +1,281 @@
-
-from __future__ import annotations
-
-import logging
-
 import numpy as np
 import pandas as pd
 
-logger = logging.getLogger(__name__)
-
-REQUIRED_COLUMNS = {"alias", "value", "dt"}
-
-# Основные признаки. Каждый обрабатывается отдельно.
-PRIMARY_TAGS = {
-    "load": ["4x0109 Ped_load"],
-    "frequency": [
-        "4x010D F_out",
-        "4x0114 F_turbine",
-    ],
-    "power": [
-        "4x0116 P_out_active",
-        "4x012D Input_active_power",
-        "4x012F Input_full_power",
-    ],
-}
-
-# Дополнительные признаки для независимой проверки.
-CONFIRMATION_TAGS = {
-    "current": [
-        "4x010E I_out_fc",
-        "4x0105 Ia",
-        "4x0106 Ib",
-        "4x0107 Ic",
-    ],
-    "pressure": [
-        "4x0129 Pump_intake_pressure_kgs",
-        "4x0610 Bottomhole pressure",
-        "4x0602 Current pump head",
-    ],
-    "vibration": [
-        "4x011C Vibration_X",
-        "4x011D Vibration_Y",
-        "4x0122 Vibration_XYZ",
-        "4x0127 Vibration_XY",
-        "4x0128 Vibration_Z",
-    ],
-}
-
-# Максимальный возраст последнего измерения для его использования.
-SIGNAL_TOLERANCE_SEC = 60
+from config import (
+    FREQ_COL, LOAD_COL, CURRENT_COL, CURRENT_FALLBACK_COL,
+    FREQ_ZERO, LOAD_ZERO,
+    EXPAND_FRACTION, MERGE_SHORT_FRACTION, MERGE_LONG_FRACTION,
+    MIN_STOP_DURATION_MIN, MAX_STOP_DURATION_MIN,
+    GAP_THRESHOLD_FRACTION, GAP_THRESHOLD_MIN, GAP_THRESHOLD_MAX,
+    CURRENT_DROP_FRACTION,
+)
 
 
-def _prepare_signal(
-    df: pd.DataFrame,
-    alias: str,
-    name: str,
-) -> pd.DataFrame:
-    part = df.loc[
-        df["alias"].eq(alias),
-        ["dt", "value"],
-    ].copy()
+def _resolve_current_col(df_wide):
+    if CURRENT_COL in df_wide.columns:
+        return CURRENT_COL
+    if CURRENT_FALLBACK_COL in df_wide.columns:
+        return CURRENT_FALLBACK_COL
+    return None
 
-    if part.empty:
-        return pd.DataFrame(
-            columns=["dt", name, f"{name}_source_dt"]
-        )
 
-    part["dt"] = pd.to_datetime(
-        part["dt"], utc=True, errors="coerce"
-    )
-    part["value"] = pd.to_numeric(
-        part["value"], errors="coerce"
-    )
+def compute_thresholds(df_wide):
+    """Средние по рабочим режимам и пороги 90%."""
+    working_mask = df_wide[FREQ_COL] > 40
+    avg_freq = df_wide.loc[working_mask, FREQ_COL].mean()
+    avg_load = df_wide.loc[working_mask, LOAD_COL].mean()
 
-    part = part.dropna(subset=["dt", "value"])
-    part = part.sort_values("dt")
-    part = part.drop_duplicates("dt", keep="last")
+    current_col = _resolve_current_col(df_wide)
+    avg_current = None
+    current_threshold = None
+    if current_col is not None:
+        avg_current = df_wide.loc[working_mask, current_col].mean()
+        current_threshold = avg_current * CURRENT_DROP_FRACTION
 
-    part = part.rename(
-        columns={
-            "dt": f"{name}_source_dt",
-            "value": name,
+    return {
+        'avg_freq': avg_freq,
+        'avg_load': avg_load,
+        'freq_90': avg_freq * EXPAND_FRACTION,
+        'load_90': avg_load * EXPAND_FRACTION,
+        'current_col': current_col,
+        'avg_current': avg_current,
+        'current_threshold': current_threshold,
+    }
+
+
+def find_anchors(df_wide):
+    """Моменты, где оба параметра ниже порога нуля."""
+    freq_zero = df_wide[FREQ_COL] < FREQ_ZERO
+    load_zero = df_wide[LOAD_COL] < LOAD_ZERO
+    is_anchor = freq_zero & load_zero
+
+    anchors = []
+    start = None
+    for time, flag in is_anchor.items():
+        if flag and start is None:
+            start = time
+        elif not flag and start is not None:
+            anchors.append((start, time))
+            start = None
+    if start is not None:
+        anchors.append((start, df_wide.index[-1]))
+    return anchors
+
+
+def expand_to_90(df_wide, anchors, freq_90, load_90):
+    """Расширение якорей до 90% среднего."""
+    expanded = []
+    for a_start, a_end in anchors:
+        s_idx = df_wide.index.get_loc(a_start)
+        while s_idx > 0:
+            if (df_wide[FREQ_COL].iloc[s_idx] >= freq_90 or
+                    df_wide[LOAD_COL].iloc[s_idx] >= load_90):
+                break
+            s_idx -= 1
+
+        e_idx = df_wide.index.get_loc(a_end)
+        while e_idx < len(df_wide) - 1:
+            if (df_wide[FREQ_COL].iloc[e_idx] >= freq_90 or
+                    df_wide[LOAD_COL].iloc[e_idx] >= load_90):
+                break
+            e_idx += 1
+
+        expanded.append((df_wide.index[s_idx], df_wide.index[e_idx]))
+    return expanded
+
+
+def compute_median_thresholds(expanded_dips):
+    run_times = []
+    for i in range(len(expanded_dips) - 1):
+        run = (expanded_dips[i + 1][0] - expanded_dips[i][1]).total_seconds() / 60
+        if run > 0:
+            run_times.append(run)
+
+    if run_times:
+        median = float(np.median(run_times))
+        return {
+            'median_run': median,
+            'merge_short': max(1.0, median * MERGE_SHORT_FRACTION),
+            'merge_long': max(5.0, median * MERGE_LONG_FRACTION),
         }
-    )
-
-    return part
+    return {'median_run': 60.0, 'merge_short': 5.0, 'merge_long': 30.0}
 
 
-def _add_signal(
-    timeline: pd.DataFrame,
-    signal: pd.DataFrame,
-    name: str,
-) -> pd.DataFrame:
-    if signal.empty:
-        timeline[name] = np.nan
-        timeline[f"{name}_source_dt"] = pd.NaT
-        timeline[f"{name}_available"] = False
-        timeline[f"{name}_age_sec"] = np.nan
-        return timeline
+def refine_end(df_wide, expanded_dips, merge_long):
+    stable_time = pd.Timedelta(minutes=merge_long)
+    refined = []
+    for start, end in expanded_dips:
+        current_end = end
+        while True:
+            next_dip = None
+            for s, e in expanded_dips:
+                if s > current_end:
+                    next_dip = (s, e)
+                    break
+            if next_dip is None:
+                break
+            if (next_dip[0] - current_end) < stable_time:
+                current_end = next_dip[1]
+            else:
+                break
+        refined.append((start, current_end))
+    return refined
 
-    result = pd.merge_asof(
-        timeline.sort_values("dt"),
-        signal.sort_values(f"{name}_source_dt"),
-        left_on="dt",
-        right_on=f"{name}_source_dt",
-        direction="backward",
-        tolerance=pd.Timedelta(
-            seconds=SIGNAL_TOLERANCE_SEC
-        ),
-    )
 
-    result[f"{name}_age_sec"] = (
-        result["dt"] - result[f"{name}_source_dt"]
-    ).dt.total_seconds()
-
-    result[f"{name}_available"] = (
-        result[f"{name}_age_sec"].notna()
-        & (
-            result[f"{name}_age_sec"]
-            <= SIGNAL_TOLERANCE_SEC
-        )
-    )
-
+def merge_intervals(intervals, gap_minutes):
+    if not intervals:
+        return []
+    gap = pd.Timedelta(minutes=gap_minutes)
+    result = []
+    cur_s, cur_e = intervals[0]
+    for nxt_s, nxt_e in intervals[1:]:
+        if nxt_s - cur_e < gap:
+            cur_e = max(cur_e, nxt_e)
+        else:
+            result.append((cur_s, cur_e))
+            cur_s, cur_e = nxt_s, nxt_e
+    result.append((cur_s, cur_e))
     return result
 
 
-def _get_all_aliases() -> dict[str, str]:
-    result = {}
+def filter_noise(intervals):
+    if not intervals:
+        return [], 5.0
 
-    for category, aliases in PRIMARY_TAGS.items():
-        for index, alias in enumerate(aliases, start=1):
-            result[f"{category}_{index}"] = alias
+    durations = np.array([(e - s).total_seconds() / 60 for s, e in intervals])
+    sorted_durs = np.sort(durations)
 
-    for category, aliases in CONFIRMATION_TAGS.items():
-        for index, alias in enumerate(aliases, start=1):
-            result[f"{category}_{index}"] = alias
+    bins = np.logspace(
+        np.log10(max(0.1, sorted_durs[0])),
+        np.log10(sorted_durs[-1]),
+        num=20
+    )
+    hist, bin_edges = np.histogram(sorted_durs, bins=bins)
+    max_idx = int(np.argmax(hist))
 
-    return result
+    threshold = (
+        bin_edges[max_idx + 1] * 1.5
+        if max_idx < len(bin_edges) - 1
+        else 5.0
+    )
+    threshold = max(MIN_STOP_DURATION_MIN, min(threshold, MAX_STOP_DURATION_MIN))
+
+    min_duration = pd.Timedelta(minutes=threshold)
+    filtered = [(s, e) for s, e in intervals if (e - s) >= min_duration]
+    return filtered, threshold
 
 
-def detect_stops(
-    df: pd.DataFrame,
-    well_id: str | int | None = None,
-) -> pd.DataFrame:
-    """
-    Формирует временную шкалу признаков для исследования остановок.
+def _current_confirms_stop(df_wide, idx, thresholds):
+    """Проверка: ток упал ниже порога (или данных нет)."""
+    current_col = thresholds['current_col']
+    if current_col is None:
+        return True  # нет тока — не можем проверить, считаем подтверждённым
 
-    Не назначает остановку только по отсутствию данных.
-    Не интерполирует значения и не заполняет пропуски.
-    Не объединяет разные датчики в один сигнал.
-    """
+    thresh = thresholds['current_threshold']
+    if thresh is None:
+        return True
 
-    missing = REQUIRED_COLUMNS - set(df.columns)
-    if missing:
-        raise ValueError(
-            f"Отсутствуют обязательные колонки: {sorted(missing)}"
+    val = df_wide[current_col].iloc[idx]
+    if pd.isna(val):
+        return True
+    return val < thresh
+
+
+def recover_lost_anchors(df_wide, anchors, merged_dips, thresholds):
+    """Проверка потерянных якорей по пропускам + подтверждение током."""
+    final_set = set(merged_dips)
+    lost = [a for a in anchors if a not in final_set]
+
+    if merged_dips:
+        stop_durations = [(e - s).total_seconds() / 60 for s, e in merged_dips]
+        median_stop = float(np.median(stop_durations))
+        gap_threshold = pd.Timedelta(
+            minutes=max(GAP_THRESHOLD_MIN,
+                        min(median_stop * GAP_THRESHOLD_FRACTION, GAP_THRESHOLD_MAX))
+        )
+    else:
+        gap_threshold = pd.Timedelta(minutes=15)
+
+    recovered = []
+    ambiguous = []
+
+    for a_start, a_end in lost:
+        idx = df_wide.index.get_loc(a_start)
+        left_gap = df_wide.index[idx] - df_wide.index[idx - 1] if idx > 0 else pd.Timedelta(0)
+
+        idx_end = df_wide.index.get_loc(a_end)
+        right_gap = (
+            df_wide.index[idx_end + 1] - df_wide.index[idx_end]
+            if idx_end < len(df_wide) - 1 else pd.Timedelta(0)
         )
 
-    if df.empty:
-        logger.warning("Скважина %s: нет данных", well_id)
-        return pd.DataFrame()
+        has_long_gap = (left_gap > gap_threshold) or (right_gap > gap_threshold)
+        if not has_long_gap:
+            continue
 
-    data = df.copy()
+        # Ищем >90% в обе стороны
+        s_idx = df_wide.index.get_loc(a_start)
+        while s_idx > 0:
+            if (df_wide[FREQ_COL].iloc[s_idx] >= thresholds['freq_90'] or
+                    df_wide[LOAD_COL].iloc[s_idx] >= thresholds['load_90']):
+                break
+            s_idx -= 1
 
-    data["dt"] = pd.to_datetime(
-        data["dt"], utc=True, errors="coerce"
-    )
-    data["value"] = pd.to_numeric(
-        data["value"], errors="coerce"
-    )
+        e_idx = df_wide.index.get_loc(a_end)
+        while e_idx < len(df_wide) - 1:
+            if (df_wide[FREQ_COL].iloc[e_idx] >= thresholds['freq_90'] or
+                    df_wide[LOAD_COL].iloc[e_idx] >= thresholds['load_90']):
+                break
+            e_idx += 1
 
-    data = data.dropna(subset=["dt", "alias"])
+        rec_start = df_wide.index[s_idx]
+        rec_end = df_wide.index[e_idx]
 
-    if data.empty:
-        return pd.DataFrame()
+        # Проверка током в момент якоря
+        anchor_mid_idx = (s_idx + e_idx) // 2
+        if _current_confirms_stop(df_wide, anchor_mid_idx, thresholds):
+            recovered.append((rec_start, rec_end))
+        else:
+            ambiguous.append({
+                'anchor_start': a_start,
+                'anchor_end': a_end,
+                'recovered_start': rec_start,
+                'recovered_end': rec_end,
+                'reason': 'current_not_confirmed',
+            })
 
-    # Временная шкала строится по фактическим моментам измерений.
-    timeline = (
-        data[["dt"]]
-        .drop_duplicates()
-        .sort_values("dt")
-        .reset_index(drop=True)
-    )
+    return recovered, ambiguous
 
-    aliases = _get_all_aliases()
-    present_aliases = set(data["alias"].unique())
 
-    for name, alias in aliases.items():
-        signal = _prepare_signal(data, alias, name)
-        timeline = _add_signal(timeline, signal, name)
-
-    # Доступность категорий основных признаков.
-    for category in PRIMARY_TAGS:
-        columns = [
-            f"{category}_{i}_available"
-            for i in range(1, len(PRIMARY_TAGS[category]) + 1)
-        ]
-
-        timeline[f"{category}_available"] = (
-            timeline[columns].any(axis=1)
-        )
-
-    # Доступность дополнительных признаков.
-    for category in CONFIRMATION_TAGS:
-        columns = [
-            f"{category}_{i}_available"
-            for i in range(
-                1, len(CONFIRMATION_TAGS[category]) + 1
-            )
-        ]
-
-        timeline[f"{category}_available"] = (
-            timeline[columns].any(axis=1)
-        )
-
-    # Сколько основных категорий доступно в каждый момент.
-    primary_columns = [
-        f"{category}_available"
-        for category in PRIMARY_TAGS
-    ]
-
-    timeline["primary_signal_count"] = (
-        timeline[primary_columns].sum(axis=1)
+def detect_stops(df_wide):
+    """Полный пайплайн детекции остановок."""
+    thresholds = compute_thresholds(df_wide)
+    anchors = find_anchors(df_wide)
+    expanded = expand_to_90(
+        df_wide, anchors, thresholds['freq_90'], thresholds['load_90']
     )
 
-    # Сколько дополнительных категорий доступно.
-    confirmation_columns = [
-        f"{category}_available"
-        for category in CONFIRMATION_TAGS
-    ]
+    med = compute_median_thresholds(expanded)
+    refined = refine_end(df_wide, expanded, med['merge_long'])
 
-    timeline["confirmation_signal_count"] = (
-        timeline[confirmation_columns].sum(axis=1)
+    merged_short = merge_intervals(refined, med['merge_short'])
+    filtered, min_dur = filter_noise(merged_short)
+    merged_long = merge_intervals(filtered, med['merge_long'])
+
+    recovered, ambiguous = recover_lost_anchors(
+        df_wide, anchors, merged_long, thresholds
     )
 
-    # Доступность конкретных исходных тегов для каждой скважины.
-    for name, alias in aliases.items():
-        timeline[f"{name}_tag_exists"] = (
-            alias in present_aliases
-        )
+    all_stops = sorted(merged_long + recovered, key=lambda x: x[0])
+    all_stops = merge_intervals(all_stops, med['merge_short'])
+    all_stops = merge_intervals(all_stops, med['merge_long'])
 
-    # Пока не присваиваем рабочее/нерабочее состояние:
-    # для этого необходимо экспериментально определить пороги.
-    timeline["state"] = "unknown"
-
-    timeline.loc[
-        timeline["primary_signal_count"] > 0,
-        "state",
-    ] = "candidate_analysis"
-
-    timeline.loc[
-        timeline["primary_signal_count"].eq(0),
-        "state",
-    ] = "insufficient_primary_data"
-
-    timeline["well_id"] = (
-        str(well_id) if well_id is not None else None
-    )
-
-    logger.info(
-        "Скважина %s: сформирована временная шкала, строк: %d",
-        well_id,
-        len(timeline),
-    )
-
-    logger.info(
-        "Доступные основные признаки: %s",
-        {
-            category: bool(
-                timeline[f"{category}_available"].any()
-            )
-            for category in PRIMARY_TAGS
-        },
-    )
-
-    logger.info(
-        "Доступные подтверждающие признаки: %s",
-        {
-            category: bool(
-                timeline[f"{category}_available"].any()
-            )
-            for category in CONFIRMATION_TAGS
-        },
-    )
-
-    return timeline.reset_index(drop=True)
-
-
-def detect_equipment_state(
-    df: pd.DataFrame,
-    well_id: str | int | None = None,
-) -> pd.DataFrame:
-    return detect_stops(df, well_id)
+    return {
+        'stops': all_stops,
+        'thresholds': thresholds,
+        'median': med,
+        'min_stop_duration': min_dur,
+        'anchors': anchors,
+        'recovered': recovered,
+        'ambiguous': ambiguous,
+    }
