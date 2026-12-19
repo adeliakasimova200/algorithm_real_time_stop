@@ -26,6 +26,7 @@ def _median_interval(s):
  return float(d.median()) if len(d) else float(GAP_THRESHOLD_MIN)
 
 def detect_stops(df,well_id=None):
+ if df is None: return pd.DataFrame()
  missing={"alias","value","dt"}-set(df.columns)
  if missing: raise ValueError(f"Отсутствуют колонки: {sorted(missing)}")
  if df is None or df.empty: return pd.DataFrame()

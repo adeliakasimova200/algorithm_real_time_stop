@@ -24,7 +24,8 @@ def preprocess_telemetry(df,well_id="unknown"):
  original=d.value;numeric=pd.to_numeric(original,errors="coerce")
  d["is_missing_value"]=original.isna();d["is_invalid_value"]=original.notna()&numeric.isna();d["value"]=numeric
  d["is_duplicate"]=d.duplicated(["device_id","alias","dt"],keep=False)
- d=d.sort_values(["dt","alias"],kind="stable",na_position="last",ignore_index=True)
+ # Глобальная сортировка миллионов строк не нужна: этапы ниже сортируют
+ # только группы тегов или три якорных ряда.
  log.info("Предобработка %s: %d строк, %d тегов",well_id,len(d),d.alias.nunique())
  return d
 
