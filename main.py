@@ -1,364 +1,90 @@
+import pandas as pd
 
-"""Главный модуль алгоритма обнаружения остановок УЭЦН."""
-
-import logging
-from pathlib import Path
-
-from config import (
-    BASE_DIR,
-    DETECTED_STOPS_DIR,
-    LOGS_DIR,
-)
-
-from data_loader import (
-    load_telemetry,
-    load_operator_data,
-    save_results,
-)
-
-from preprocessor import preprocess_telemetry
-from signal_quality import analyze_signal_quality
+from config import BASE_DATA_DIR, TELEMETRY_MANUFACTURER
+from data_loader import load_telemetry, load_operator
 from detector import detect_stops
-from stop_extractor import extract_events
-from recovery import analyze_recovery
 from matcher import match_events
-from visualizer import plot_signals
-from utils import setup_logger, ensure_dir
+from utils import has_time_overlaps
+from visualizer import plot_well
 
 
-# ============================================================
-# НАСТРОЙКИ ЗАПУСКА
-# ============================================================
+def process_well(well_id, do_plot=False,
+                 telemetry_manufacturer=TELEMETRY_MANUFACTURER):
+    print(f"\n===== Скважина {well_id} =====")
 
-# Пока тестируем на скважине 1004.
-TEST_WELL_ID = "1004"
+    df_wide = load_telemetry(well_id, telemetry_manufacturer)
+    df_ops, col_stop, col_start, col_type = load_operator(well_id)
 
-# Часовой пояс АРМИТС пока не подтверждён.
-ARMITS_TIMEZONE_VERIFIED = False
+    overlaps = has_time_overlaps(df_ops, col_stop, col_start)
+    if overlaps:
+        print(f"Наложения у оператора: {len(overlaps)}")
 
-RESULTS_DIR = Path("results")
+    det = detect_stops(df_wide)
+    stops = det['stops']
+    thresholds = det['thresholds']
 
+    print(f"Найдено остановок: {len(stops)}")
+    print(f"Восстановлено якорей: {len(det['recovered'])}")
+    print(f"Неоднозначных (не подтверждены током): {len(det['ambiguous'])}")
+    print(f"Порог шума: {det['min_stop_duration']:.1f} мин")
+    print(f"Медиана работы: {det['median']['median_run']:.1f} мин")
+    print(f"merge_short: {det['median']['merge_short']:.1f} мин")
+    print(f"merge_long: {det['median']['merge_long']:.1f} мин")
 
-# ============================================================
-# СОХРАНЕНИЕ РЕЗУЛЬТАТОВ
-# ============================================================
-
-def save_stage(data, well_id, folder, prefix, logger):
-    """Сохраняет результат этапа, если таблица не пустая."""
-
-    if data is None or data.empty:
-        logger.info(f"{prefix}: данных для сохранения нет.")
-        return
-
-    output_dir = ensure_dir(folder)
-
-    save_results(
-        data,
-        well_id,
-        output_dir,
-        prefix,
+    df_match = match_events(
+        df_ops, col_stop, col_start, col_type,
+        stops, df_wide, thresholds
     )
 
-    logger.info(
-        f"{prefix}: сохранено строк — {len(data)}."
-    )
+    matched = (~df_match['ambiguous']).sum()
+    print(f"Сопоставлено (однозначно): {matched} из {len(df_ops)}")
+    print(f"Неоднозначных: {df_match['ambiguous'].sum()}")
 
+    if do_plot:
+        plot_well(
+            df_wide, df_ops, df_match, thresholds, stops,
+            col_stop, col_start, well_id
+        )
 
-# ============================================================
-# ОБРАБОТКА ОДНОЙ СКВАЖИНЫ
-# ============================================================
-
-def process_well(well_id: str) -> dict:
-
-    logger = setup_logger(well_id, "main")
-
-    logger.info("=" * 65)
-    logger.info(f"НАЧАЛО ОБРАБОТКИ СКВАЖИНЫ {well_id}")
-    logger.info("=" * 65)
-
-    result = {
-        "well_id": well_id,
-        "status": "started",
-        "telemetry_rows": 0,
-        "quality_signals": 0,
-        "timeline_rows": 0,
-        "candidate_events": 0,
-        "recovery_events": 0,
-        "operator_records": 0,
-        "matched_records": 0,
-        "error": None,
+    return {
+        'well_id': well_id,
+        'stops_count': len(stops),
+        'recovered': len(det['recovered']),
+        'ambiguous_detection': len(det['ambiguous']),
+        'matched': matched,
+        'ambiguous_match': int(df_match['ambiguous'].sum()),
+        'operator_records': len(df_ops),
+        'df_match': df_match,
+        'stops': stops,
+        'detection': det,
     }
 
-    try:
-        # ----------------------------------------------------
-        # 1. ЗАГРУЗКА ТЕЛЕМЕТРИИ
-        # ----------------------------------------------------
 
-        logger.info("Этап 1/9. Загрузка телеметрии.")
+def run_all(do_plot_for=None):
+    do_plot_for = do_plot_for or []
+    tel_dir = BASE_DATA_DIR / TELEMETRY_MANUFACTURER
+    well_ids = sorted([p.name for p in tel_dir.iterdir() if p.is_dir()])
 
-        telemetry = load_telemetry(well_id)
+    summary = []
+    for well_id in well_ids:
+        try:
+            res = process_well(well_id, do_plot=(well_id in do_plot_for))
+            summary.append(res)
+        except Exception as e:
+            print(f"[!] Ошибка по скважине {well_id}: {e}")
 
-        if telemetry.empty:
-            logger.warning("Телеметрия отсутствует.")
-            result["status"] = "no_telemetry"
-            return result
-
-        result["telemetry_rows"] = len(telemetry)
-
-        logger.info(
-            f"Загружено измерений: {len(telemetry):,}"
+    print("\n===== СВОДКА =====")
+    for res in summary:
+        print(
+            f"Скважина {res['well_id']}: "
+            f"остановок={res['stops_count']}, "
+            f"восстановлено={res['recovered']}, "
+            f"сопоставлено={res['matched']}/{res['operator_records']}, "
+            f"неоднозначно={res['ambiguous_match']}"
         )
 
-        # ----------------------------------------------------
-        # 2. ЗАГРУЗКА АРМИТС
-        # ----------------------------------------------------
-
-        logger.info("Этап 2/9. Загрузка данных АРМИТС.")
-
-        operator_data = load_operator_data(well_id)
-
-        result["operator_records"] = len(operator_data)
-
-        logger.info(
-            f"Загружено записей АРМИТС: {len(operator_data)}"
-        )
-
-        # ----------------------------------------------------
-        # 3. АНАЛИЗ КАЧЕСТВА СИГНАЛОВ
-        # ----------------------------------------------------
-
-        logger.info("Этап 3/9. Анализ качества сигналов.")
-
-        quality_report = analyze_signal_quality(
-            telemetry,
-            well_id,
-        )
-
-        result["quality_signals"] = len(quality_report)
-
-        save_stage(
-            quality_report,
-            well_id,
-            RESULTS_DIR / "signal_quality",
-            "quality",
-            logger,
-        )
-
-        # ----------------------------------------------------
-        # 4. ПРЕДОБРАБОТКА
-        # ----------------------------------------------------
-
-        logger.info("Этап 4/9. Предварительная обработка.")
-
-        prepared = preprocess_telemetry(
-            telemetry,
-            well_id,
-        )
-
-        if prepared.empty:
-            logger.warning(
-                "После предобработки данные отсутствуют."
-            )
-            result["status"] = "preprocessing_failed"
-            return result
-
-        logger.info(
-            f"Подготовлено строк: {len(prepared):,}"
-        )
-
-        # ----------------------------------------------------
-        # 5. ОБНАРУЖЕНИЕ КАНДИДАТОВ
-        # ----------------------------------------------------
-
-        logger.info("Этап 5/9. Анализ состояния оборудования.")
-
-        timeline = detect_stops(
-            prepared,
-            well_id,
-        )
-
-        result["timeline_rows"] = len(timeline)
-
-        logger.info(
-            f"Получено временных точек: {len(timeline):,}"
-        )
-
-        save_stage(
-            timeline,
-            well_id,
-            RESULTS_DIR / "detection_timeline",
-            "timeline",
-            logger,
-        )
-
-        # ----------------------------------------------------
-        # 6. ИЗВЛЕЧЕНИЕ СОБЫТИЙ
-        # ----------------------------------------------------
-
-        logger.info("Этап 6/9. Извлечение событий остановки.")
-
-        events = extract_events(
-            timeline,
-            well_id,
-        )
-
-        result["candidate_events"] = len(events)
-
-        save_stage(
-            events,
-            well_id,
-            DETECTED_STOPS_DIR,
-            "stops",
-            logger,
-        )
-
-        logger.info(
-            f"Извлечено событий: {len(events)}"
-        )
-
-        # ----------------------------------------------------
-        # 7. АНАЛИЗ ПОПЫТОК ВОССТАНОВЛЕНИЯ
-        # ----------------------------------------------------
-
-        logger.info("Этап 7/9. Анализ попыток восстановления.")
-
-        recovery_events = analyze_recovery(
-            events,
-            well_id,
-        )
-
-        result["recovery_events"] = len(recovery_events)
-
-        save_stage(
-            recovery_events,
-            well_id,
-            RESULTS_DIR / "recovery",
-            "recovery",
-            logger,
-        )
-
-        # ----------------------------------------------------
-        # 8. СОПОСТАВЛЕНИЕ С АРМИТС
-        # ----------------------------------------------------
-
-        logger.info("Этап 8/9. Сопоставление с АРМИТС.")
-
-        matched = match_events(
-            recovery_events,
-            operator_data,
-            well_id,
-            timezone_verified=ARMITS_TIMEZONE_VERIFIED,
-        )
-
-        result["matched_records"] = len(matched)
-
-        save_stage(
-            matched,
-            well_id,
-            RESULTS_DIR / "matched_events",
-            "matched",
-            logger,
-        )
-
-        if not ARMITS_TIMEZONE_VERIFIED:
-            logger.warning(
-                "Сопоставление по времени не выполнено: "
-                "часовой пояс АРМИТС не подтверждён."
-            )
-
-        # ----------------------------------------------------
-        # 9. ВИЗУАЛИЗАЦИЯ
-        # ----------------------------------------------------
-
-        logger.info("Этап 9/9. Построение графиков.")
-
-        plots_dir = ensure_dir(
-            RESULTS_DIR / "plots"
-        )
-
-        plot_path = plots_dir / f"{well_id}_signals.html"
-
-        plot_signals(
-            timeline,
-            well_id,
-            operator_events=operator_data,
-            stop_events=recovery_events,
-            output_path=plot_path,
-            timezone_verified=ARMITS_TIMEZONE_VERIFIED,
-        )
-
-        logger.info(
-            f"График сохранён: {plot_path}"
-        )
-
-        result["status"] = "success"
-
-        logger.info("=" * 65)
-        logger.info(
-            f"ОБРАБОТКА СКВАЖИНЫ {well_id} ЗАВЕРШЕНА"
-        )
-        logger.info(f"Событий: {result['candidate_events']}")
-        logger.info("=" * 65)
-
-    except Exception as error:
-        logger.exception(
-            f"Ошибка обработки скважины {well_id}: {error}"
-        )
-
-        result["status"] = "error"
-        result["error"] = str(error)
-
-    finally:
-        # Освобождаем ссылки на большие таблицы.
-        for name in (
-            "telemetry",
-            "prepared",
-            "timeline",
-            "quality_report",
-            "operator_data",
-            "events",
-            "recovery_events",
-            "matched",
-        ):
-            if name in locals():
-                del locals()[name]
-
-    return result
+    return summary
 
 
-# ============================================================
-# ТОЧКА ВХОДА
-# ============================================================
-
-def main():
-
-    ensure_dir(LOGS_DIR)
-    ensure_dir(DETECTED_STOPS_DIR)
-    ensure_dir(RESULTS_DIR)
-
-    logger = logging.getLogger("main_entry")
-    logger.setLevel(logging.INFO)
-
-    if not logger.handlers:
-        handler = logging.StreamHandler()
-        handler.setFormatter(
-            logging.Formatter(
-                "%(asctime)s [%(levelname)s] %(message)s"
-            )
-        )
-        logger.addHandler(handler)
-
-    logger.info(
-        "ЗАПУСК АЛГОРИТМА ОБНАРУЖЕНИЯ ОСТАНОВОК УЭЦН"
-    )
-
-    result = process_well(TEST_WELL_ID)
-
-    logger.info("=" * 65)
-    logger.info("ИТОГОВЫЙ РЕЗУЛЬТАТ")
-    logger.info(result)
-    logger.info("=" * 65)
-
-
-if __name__ == "__main__":
-    main()
+if __name__ == '__main__':
+    run_all(do_plot_for=['617'])
