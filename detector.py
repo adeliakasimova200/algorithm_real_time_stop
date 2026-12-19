@@ -1,293 +1,78 @@
-
+"""Быстрый детектор состояния УЭЦН по трём якорным тегам."""
 from __future__ import annotations
-
 import logging
-
 import numpy as np
 import pandas as pd
+from config import (TAG_FREQ,TAG_TURBINE_FREQUENCY,TAG_LOAD,WORKING_FREQ_MIN,
+ ANCHOR_FREQ_THRESHOLD,ANCHOR_LOAD_THRESHOLD,MIN_ANCHOR_SIGNALS,
+ ALLOW_SINGLE_ANCHOR_CLASSIFICATION,GAP_THRESHOLD_FACTOR,GAP_THRESHOLD_MIN,
+ GAP_THRESHOLD_MAX,GAP_ESTIMATION_MIN_SAMPLES)
+log=logging.getLogger(__name__)
+ANCHORS={"frequency_out":TAG_FREQ,"frequency_turbine":TAG_TURBINE_FREQUENCY,"load":TAG_LOAD}
 
-logger = logging.getLogger(__name__)
+def _naive(s):
+ p=pd.to_datetime(s,errors="coerce",format="mixed")
+ if isinstance(p.dtype,pd.DatetimeTZDtype): return p.dt.tz_localize(None)
+ if p.dtype==object:
+  def strip(v):
+   if pd.isna(v): return pd.NaT
+   return v.tz_localize(None) if getattr(v,"tzinfo",None) else v
+  return pd.to_datetime(p.map(strip),errors="coerce")
+ return p
 
-REQUIRED_COLUMNS = {"alias", "value", "dt"}
+def _median_interval(s):
+ d=s.sort_values().drop_duplicates().diff().dt.total_seconds()
+ d=d[(d>0)&d.notna()]
+ return float(d.median()) if len(d) else float(GAP_THRESHOLD_MIN)
 
-# Основные признаки. Каждый обрабатывается отдельно.
-PRIMARY_TAGS = {
-    "load": ["4x0109 Ped_load"],
-    "frequency": [
-        "4x010D F_out",
-        "4x0114 F_turbine",
-    ],
-    "power": [
-        "4x0116 P_out_active",
-        "4x012D Input_active_power",
-        "4x012F Input_full_power",
-    ],
-}
+def detect_stops(df,well_id=None):
+ missing={"alias","value","dt"}-set(df.columns)
+ if missing: raise ValueError(f"Отсутствуют колонки: {sorted(missing)}")
+ if df is None or df.empty: return pd.DataFrame()
+ # Фильтруем до сортировки и преобразований: остальные 38 тегов не нужны детектору.
+ d=df.loc[df.alias.isin(list(ANCHORS.values())),["dt","alias","value"]].copy()
+ if d.empty: return pd.DataFrame()
+ d["dt"]=_naive(d.dt); d["value"]=pd.to_numeric(d.value,errors="coerce")
+ d=d.dropna(subset=["dt","value"]).sort_values("dt",kind="stable").drop_duplicates(["alias","dt"],keep="last")
+ if d.empty: return pd.DataFrame()
+ t=pd.DataFrame({"dt":pd.Index(d.dt.drop_duplicates()).sort_values()}).reset_index(drop=True)
+ for name,alias in ANCHORS.items():
+  p=d.loc[d.alias.eq(alias),["dt","value"]]
+  if p.empty:
+   t[name]=np.nan;t[f"{name}_available"]=False;t[f"{name}_age_sec"]=np.nan
+   continue
+  p=p.rename(columns={"dt":f"{name}_source_dt","value":name})
+  tol=min(float(GAP_THRESHOLD_MAX),max(1.,_median_interval(p[f"{name}_source_dt"])*1.5))
+  t=pd.merge_asof(t.sort_values("dt"),p.sort_values(f"{name}_source_dt"),
+   left_on="dt",right_on=f"{name}_source_dt",direction="backward",tolerance=pd.Timedelta(seconds=tol))
+  age=(t.dt-t[f"{name}_source_dt"]).dt.total_seconds()
+  t[f"{name}_age_sec"]=age;t[f"{name}_available"]=age.notna()
+  del p
+ avail=[];work=[];stop=[]
+ for name in ANCHORS:
+  a=t[f"{name}_available"];avail.append(a.astype("int8"))
+  if name=="load":
+   work.append((t[name]>float(ANCHOR_LOAD_THRESHOLD))&a)
+   stop.append((t[name]<=float(ANCHOR_LOAD_THRESHOLD))&a)
+  else:
+   work.append((t[name]>=float(WORKING_FREQ_MIN))&a)
+   stop.append((t[name]<=float(ANCHOR_FREQ_THRESHOLD))&a)
+ t["anchor_available_count"]=np.sum(avail,axis=0).astype("int8")
+ t["working_votes"]=np.sum([x.astype("int8") for x in work],axis=0).astype("int8")
+ t["stop_votes"]=np.sum([x.astype("int8") for x in stop],axis=0).astype("int8")
+ votes=1 if ALLOW_SINGLE_ANCHOR_CLASSIFICATION else max(2,int(MIN_ANCHOR_SIGNALS))
+ enough=t.anchor_available_count>=votes
+ t["state"]="uncertain"
+ t.loc[t.anchor_available_count.eq(0),"state"]="unknown"
+ t.loc[enough&(t.working_votes>=votes),"state"]="working"
+ t.loc[enough&(t.stop_votes>=votes),"state"]="not_working"
+ t.loc[(t.anchor_available_count>0)&t.working_votes.eq(0)&t.stop_votes.eq(0),"state"]="candidate"
+ diff=t.dt.diff().dt.total_seconds();positive=diff[(diff>0)&diff.notna()]
+ expected=float(positive.median()) if len(positive) else float(GAP_THRESHOLD_MIN)
+ gap=min(float(GAP_THRESHOLD_MAX),max(float(GAP_THRESHOLD_MIN),expected*float(GAP_THRESHOLD_FACTOR)))
+ t["telemetry_gap_before"]=diff>gap;t.loc[t.telemetry_gap_before,"state"]="telemetry_gap"
+ t["gap_threshold_sec"]=gap;t["well_id"]=str(well_id) if well_id is not None else None
+ log.info("Скважина %s: якорная шкала %d точек; gap %.1f сек",well_id,len(t),gap)
+ return t
 
-# Дополнительные признаки для независимой проверки.
-CONFIRMATION_TAGS = {
-    "current": [
-        "4x010E I_out_fc",
-        "4x0105 Ia",
-        "4x0106 Ib",
-        "4x0107 Ic",
-    ],
-    "pressure": [
-        "4x0129 Pump_intake_pressure_kgs",
-        "4x0610 Bottomhole pressure",
-        "4x0602 Current pump head",
-    ],
-    "vibration": [
-        "4x011C Vibration_X",
-        "4x011D Vibration_Y",
-        "4x0122 Vibration_XYZ",
-        "4x0127 Vibration_XY",
-        "4x0128 Vibration_Z",
-    ],
-}
-
-# Максимальный возраст последнего измерения для его использования.
-SIGNAL_TOLERANCE_SEC = 60
-
-
-def _prepare_signal(
-    df: pd.DataFrame,
-    alias: str,
-    name: str,
-) -> pd.DataFrame:
-    part = df.loc[
-        df["alias"].eq(alias),
-        ["dt", "value"],
-    ].copy()
-
-    if part.empty:
-        return pd.DataFrame(
-            columns=["dt", name, f"{name}_source_dt"]
-        )
-
-    part["dt"] = pd.to_datetime(
-        part["dt"], utc=True, errors="coerce"
-    )
-    part["value"] = pd.to_numeric(
-        part["value"], errors="coerce"
-    )
-
-    part = part.dropna(subset=["dt", "value"])
-    part = part.sort_values("dt")
-    part = part.drop_duplicates("dt", keep="last")
-
-    part = part.rename(
-        columns={
-            "dt": f"{name}_source_dt",
-            "value": name,
-        }
-    )
-
-    return part
-
-
-def _add_signal(
-    timeline: pd.DataFrame,
-    signal: pd.DataFrame,
-    name: str,
-) -> pd.DataFrame:
-    if signal.empty:
-        timeline[name] = np.nan
-        timeline[f"{name}_source_dt"] = pd.NaT
-        timeline[f"{name}_available"] = False
-        timeline[f"{name}_age_sec"] = np.nan
-        return timeline
-
-    result = pd.merge_asof(
-        timeline.sort_values("dt"),
-        signal.sort_values(f"{name}_source_dt"),
-        left_on="dt",
-        right_on=f"{name}_source_dt",
-        direction="backward",
-        tolerance=pd.Timedelta(
-            seconds=SIGNAL_TOLERANCE_SEC
-        ),
-    )
-
-    result[f"{name}_age_sec"] = (
-        result["dt"] - result[f"{name}_source_dt"]
-    ).dt.total_seconds()
-
-    result[f"{name}_available"] = (
-        result[f"{name}_age_sec"].notna()
-        & (
-            result[f"{name}_age_sec"]
-            <= SIGNAL_TOLERANCE_SEC
-        )
-    )
-
-    return result
-
-
-def _get_all_aliases() -> dict[str, str]:
-    result = {}
-
-    for category, aliases in PRIMARY_TAGS.items():
-        for index, alias in enumerate(aliases, start=1):
-            result[f"{category}_{index}"] = alias
-
-    for category, aliases in CONFIRMATION_TAGS.items():
-        for index, alias in enumerate(aliases, start=1):
-            result[f"{category}_{index}"] = alias
-
-    return result
-
-
-def detect_stops(
-    df: pd.DataFrame,
-    well_id: str | int | None = None,
-) -> pd.DataFrame:
-    """
-    Формирует временную шкалу признаков для исследования остановок.
-
-    Не назначает остановку только по отсутствию данных.
-    Не интерполирует значения и не заполняет пропуски.
-    Не объединяет разные датчики в один сигнал.
-    """
-
-    missing = REQUIRED_COLUMNS - set(df.columns)
-    if missing:
-        raise ValueError(
-            f"Отсутствуют обязательные колонки: {sorted(missing)}"
-        )
-
-    if df.empty:
-        logger.warning("Скважина %s: нет данных", well_id)
-        return pd.DataFrame()
-
-    data = df.copy()
-
-    data["dt"] = pd.to_datetime(
-        data["dt"], utc=True, errors="coerce"
-    )
-    data["value"] = pd.to_numeric(
-        data["value"], errors="coerce"
-    )
-
-    data = data.dropna(subset=["dt", "alias"])
-
-    if data.empty:
-        return pd.DataFrame()
-
-    # Временная шкала строится по фактическим моментам измерений.
-    timeline = (
-        data[["dt"]]
-        .drop_duplicates()
-        .sort_values("dt")
-        .reset_index(drop=True)
-    )
-
-    aliases = _get_all_aliases()
-    present_aliases = set(data["alias"].unique())
-
-    for name, alias in aliases.items():
-        signal = _prepare_signal(data, alias, name)
-        timeline = _add_signal(timeline, signal, name)
-
-    # Доступность категорий основных признаков.
-    for category in PRIMARY_TAGS:
-        columns = [
-            f"{category}_{i}_available"
-            for i in range(1, len(PRIMARY_TAGS[category]) + 1)
-        ]
-
-        timeline[f"{category}_available"] = (
-            timeline[columns].any(axis=1)
-        )
-
-    # Доступность дополнительных признаков.
-    for category in CONFIRMATION_TAGS:
-        columns = [
-            f"{category}_{i}_available"
-            for i in range(
-                1, len(CONFIRMATION_TAGS[category]) + 1
-            )
-        ]
-
-        timeline[f"{category}_available"] = (
-            timeline[columns].any(axis=1)
-        )
-
-    # Сколько основных категорий доступно в каждый момент.
-    primary_columns = [
-        f"{category}_available"
-        for category in PRIMARY_TAGS
-    ]
-
-    timeline["primary_signal_count"] = (
-        timeline[primary_columns].sum(axis=1)
-    )
-
-    # Сколько дополнительных категорий доступно.
-    confirmation_columns = [
-        f"{category}_available"
-        for category in CONFIRMATION_TAGS
-    ]
-
-    timeline["confirmation_signal_count"] = (
-        timeline[confirmation_columns].sum(axis=1)
-    )
-
-    # Доступность конкретных исходных тегов для каждой скважины.
-    for name, alias in aliases.items():
-        timeline[f"{name}_tag_exists"] = (
-            alias in present_aliases
-        )
-
-    # Пока не присваиваем рабочее/нерабочее состояние:
-    # для этого необходимо экспериментально определить пороги.
-    timeline["state"] = "unknown"
-
-    timeline.loc[
-        timeline["primary_signal_count"] > 0,
-        "state",
-    ] = "candidate_analysis"
-
-    timeline.loc[
-        timeline["primary_signal_count"].eq(0),
-        "state",
-    ] = "insufficient_primary_data"
-
-    timeline["well_id"] = (
-        str(well_id) if well_id is not None else None
-    )
-
-    logger.info(
-        "Скважина %s: сформирована временная шкала, строк: %d",
-        well_id,
-        len(timeline),
-    )
-
-    logger.info(
-        "Доступные основные признаки: %s",
-        {
-            category: bool(
-                timeline[f"{category}_available"].any()
-            )
-            for category in PRIMARY_TAGS
-        },
-    )
-
-    logger.info(
-        "Доступные подтверждающие признаки: %s",
-        {
-            category: bool(
-                timeline[f"{category}_available"].any()
-            )
-            for category in CONFIRMATION_TAGS
-        },
-    )
-
-    return timeline.reset_index(drop=True)
-
-
-def detect_equipment_state(
-    df: pd.DataFrame,
-    well_id: str | int | None = None,
-) -> pd.DataFrame:
-    return detect_stops(df, well_id)
+def detect_equipment_state(df,well_id=None): return detect_stops(df,well_id)
