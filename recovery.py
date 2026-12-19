@@ -1,12 +1,7 @@
-"""Анализ пропусков и неоднозначных остановок."""
 
-"""
-Анализ попыток восстановления работы УЭЦН.
+from __future__ import annotations
 
-Близкие остановки могут относиться к одной попытке восстановления.
-Отдельные события не удаляются: для каждого сохраняется исходная запись
-и добавляется идентификатор группы восстановления.
-"""
+import logging
 
 import pandas as pd
 
@@ -14,28 +9,24 @@ from config import MERGE_LONG_FACTOR, MERGE_LONG_MIN
 from utils import setup_logger
 
 
-def _prepare_stops(df):
-    """Проверяет и подготавливает таблицу обнаруженных остановок."""
+def _prepare_stops(df: pd.DataFrame) -> pd.DataFrame:
+    """Проверяет и подготавливает интервалы остановок."""
+
     required = {"stop_start", "stop_end"}
     missing = required - set(df.columns)
 
     if missing:
         raise ValueError(
-            f"В таблице остановок отсутствуют столбцы: {missing}. "
-            "Ожидаются stop_start и stop_end."
+            f"Отсутствуют обязательные столбцы: {sorted(missing)}"
         )
 
     result = df.copy()
 
     result["stop_start"] = pd.to_datetime(
-        result["stop_start"],
-        errors="coerce",
-        format="mixed",
+        result["stop_start"], utc=True, errors="coerce"
     )
     result["stop_end"] = pd.to_datetime(
-        result["stop_end"],
-        errors="coerce",
-        format="mixed",
+        result["stop_end"], utc=True, errors="coerce"
     )
 
     invalid = (
@@ -46,50 +37,51 @@ def _prepare_stops(df):
 
     if invalid.any():
         raise ValueError(
-            f"Обнаружено некорректных интервалов остановки: "
-            f"{int(invalid.sum())}."
+            f"Некорректных интервалов: {int(invalid.sum())}"
         )
 
-    result = result.sort_values("stop_start").reset_index(drop=True)
+    result = result.sort_values(
+        "stop_start"
+    ).reset_index(drop=True)
+
+    # Сохраняем исходный идентификатор события.
+    if "event_id" not in result.columns:
+        result["event_id"] = [
+            f"event_{i + 1}" for i in range(len(result))
+        ]
 
     return result
 
 
-def _calculate_working_intervals(stops):
-    """
-    Рассчитывает интервалы работы между остановками.
+def _calculate_working_intervals(
+    stops: pd.DataFrame,
+) -> pd.Series:
+    """Рассчитывает время между соседними остановками в минутах."""
 
-    Интервал — время от окончания одной остановки
-    до начала следующей.
-    """
     if len(stops) < 2:
         return pd.Series(dtype="float64")
 
-    working_intervals = (
+    intervals = (
         stops["stop_start"].iloc[1:].reset_index(drop=True)
         - stops["stop_end"].iloc[:-1].reset_index(drop=True)
     ).dt.total_seconds() / 60
 
-    # Отрицательные интервалы означают пересечение событий.
-    # Они не используются для оценки медианного времени работы.
-    return working_intervals[working_intervals >= 0]
+    return intervals[intervals >= 0]
 
 
-def analyze_recovery(df, well_id="unknown"):
+def analyze_recovery(
+    df: pd.DataFrame,
+    well_id: str | int = "unknown",
+) -> pd.DataFrame:
     """
-    Объединяет близкие остановки в группы попыток восстановления.
+    Группирует близкие остановки в возможные попытки восстановления.
 
-    Правило:
-    - рассчитывается медианное время работы между остановками;
-    - определяется порог объединения;
-    - если время работы между соседними остановками не превышает
-      порог, они относятся к одной группе;
-    - исходные остановки сохраняются.
+    Исходные события не удаляются и не объединяются физически.
 
-    Возвращает таблицу с дополнительными столбцами:
-    recovery_group_id, working_interval_min,
-    recovery_threshold_min, is_recovery_attempt.
+    Короткий интервал работы между остановками рассматривается
+    только как признак возможной попытки восстановления.
     """
+
     logger = setup_logger(well_id, name="recovery")
 
     if df is None or df.empty:
@@ -101,14 +93,13 @@ def analyze_recovery(df, well_id="unknown"):
     if stops.empty:
         return stops
 
-    working_intervals = _calculate_working_intervals(stops)
+    intervals = _calculate_working_intervals(stops)
 
-    if working_intervals.empty:
+    if intervals.empty:
         median_working_min = None
         threshold_min = None
     else:
-        median_working_min = float(working_intervals.median())
-
+        median_working_min = float(intervals.median())
         threshold_min = max(
             float(MERGE_LONG_MIN),
             median_working_min * float(MERGE_LONG_FACTOR),
@@ -118,44 +109,51 @@ def analyze_recovery(df, well_id="unknown"):
     stops["recovery_group_id"] = 1
     stops["recovery_threshold_min"] = threshold_min
     stops["is_recovery_attempt"] = False
+    stops["recovery_status"] = "single_event"
 
     if len(stops) > 1:
-        intervals = (
+        all_intervals = (
             stops["stop_start"].iloc[1:].reset_index(drop=True)
             - stops["stop_end"].iloc[:-1].reset_index(drop=True)
         ).dt.total_seconds() / 60
 
-        stops.loc[1:, "working_interval_min"] = intervals.to_numpy()
+        stops.loc[
+            1:, "working_interval_min"
+        ] = all_intervals.to_numpy()
 
-        group_ids = []
+        group_ids = [1]
         current_group = 1
 
-        for interval in intervals:
+        for interval in all_intervals:
             if (
                 threshold_min is not None
-                and interval >= 0
-                and interval <= threshold_min
+                and pd.notna(interval)
+                and 0 <= interval <= threshold_min
             ):
-                # Короткий период работы: вероятна новая попытка
-                # восстановления в рамках той же группы.
+                # Возможная повторная остановка после короткой работы.
                 pass
             else:
                 current_group += 1
 
             group_ids.append(current_group)
 
-        stops.loc[1:, "recovery_group_id"] = group_ids
+        stops["recovery_group_id"] = group_ids
 
-        stops["is_recovery_attempt"] = (
-            stops.groupby("recovery_group_id")[
-                "recovery_group_id"
-            ].transform("size") > 1
-        )
+        group_sizes = stops.groupby(
+            "recovery_group_id"
+        )["event_id"].transform("size")
+
+        stops["is_recovery_attempt"] = group_sizes > 1
+
+        stops.loc[
+            stops["is_recovery_attempt"],
+            "recovery_status",
+        ] = "possible_recovery_attempt"
 
     logger.info(
-        "Анализ восстановления завершён. Остановок: %s; "
-        "групп восстановления: %s; медианное время работы: %s мин; "
-        "порог объединения: %s мин.",
+        "Анализ восстановления завершён. "
+        "Событий: %d; групп: %d; медианный интервал: %s; "
+        "порог: %s мин.",
         len(stops),
         stops["recovery_group_id"].nunique(),
         median_working_min,
@@ -163,3 +161,12 @@ def analyze_recovery(df, well_id="unknown"):
     )
 
     return stops
+
+
+def group_recovery_attempts(
+    df: pd.DataFrame,
+    well_id: str | int = "unknown",
+) -> pd.DataFrame:
+    """Альтернативное имя функции для совместимости."""
+
+    return analyze_recovery(df, well_id)

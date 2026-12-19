@@ -1,271 +1,88 @@
 
-"""
-Предобработка телеметрии UNITEK.
-
-Задачи:
-- проверка структуры данных;
-- проверка временных меток;
-- преобразование измерений в числовой формат;
-- сохранение device_id;
-- выявление дубликатов;
-- маркировка некорректных и пропущенных значений.
-
-Важно:
-- датчики не агрегируются;
-- пропуски не заполняются;
-- дубликаты не удаляются;
-- временные метки UNITEK не переводятся в локальное время.
-"""
-
+import logging
 import pandas as pd
 
-from config import TARGET_TAGS
-from utils import setup_logger
+import config
 
+TARGET_TAGS = getattr(
+    config,
+    "TARGET_TAGS",
+    getattr(config, "ALL_NUMERIC_TAGS", None),
+)
 
-REQUIRED_COLUMNS = [
-    "device_id",
-    "alias",
-    "value",
-    "dt",
-]
-
-
-def _normalize_telemetry_datetime(series: pd.Series) -> pd.Series:
-    """
-    Проверяет временные метки телеметрии.
-
-    Ожидается timezone-aware время.
-    Если время без часового пояса, функция не назначает UTC
-    автоматически, а сообщает об ошибке.
-    """
-
-    if isinstance(series.dtype, pd.DatetimeTZDtype):
-        return series.dt.tz_convert("UTC")
-
-    if pd.api.types.is_datetime64_dtype(series.dtype):
-        raise ValueError(
-            "Временные метки UNITEK не содержат часовой пояс. "
-            "Автоматически назначать UTC небезопасно."
-        )
-
-    parsed = pd.to_datetime(
-        series,
-        format="mixed",
-        errors="coerce",
-        utc=False,
+if TARGET_TAGS is None:
+    raise ImportError(
+        "В config.py не найден TARGET_TAGS или ALL_NUMERIC_TAGS"
     )
 
-    # Проверяем, что все корректные значения имеют часовой пояс.
-    valid_mask = parsed.notna()
+logger = logging.getLogger(__name__)
 
-    if not valid_mask.any():
-        return parsed
+REQUIRED_COLUMNS = ["device_id", "alias", "value", "dt"]
+
+
+def _normalize_telemetry_datetime(series):
+    """Сохраняет часы как записаны, не переводя время в UTC."""
+    parsed = pd.to_datetime(series, errors="coerce", format="mixed")
 
     if isinstance(parsed.dtype, pd.DatetimeTZDtype):
-        return parsed.dt.tz_convert("UTC")
+        return parsed.dt.tz_localize(None)
 
     if parsed.dtype == object:
-        valid_values = parsed[valid_mask]
+        def remove_timezone(value):
+            if pd.isna(value):
+                return pd.NaT
+            timestamp = pd.Timestamp(value)
+            if timestamp.tzinfo is not None:
+                timestamp = timestamp.tz_localize(None)
+            return timestamp
 
-        for timestamp in valid_values:
-            if timestamp.tzinfo is None or timestamp.utcoffset() is None:
-                raise ValueError(
-                    "Обнаружены временные метки без часового пояса. "
-                    "Нельзя безопасно объединить их с UTC."
-                )
+        return parsed.map(remove_timezone)
 
-        return pd.to_datetime(
-            parsed,
-            errors="coerce",
-            utc=True,
-        )
-
-    raise ValueError(
-        f"Неожиданный формат временных меток: {parsed.dtype}"
-    )
+    return parsed
 
 
-def preprocess_telemetry(
-    df: pd.DataFrame,
-    well_id: str = "unknown",
-) -> pd.DataFrame:
-    """
-    Предобрабатывает телеметрию одной скважины.
-
-    Возвращает таблицу с исходными измерениями
-    и диагностическими признаками.
-    """
-
-    logger = setup_logger(str(well_id), "preprocessor")
-
+def preprocess_telemetry(df, well_id="unknown"):
     if df is None or df.empty:
-        logger.warning(
-            "Получена пустая таблица телеметрии."
-        )
+        return pd.DataFrame()
 
-        return pd.DataFrame(
-            columns=REQUIRED_COLUMNS + [
-                "is_duplicate",
-                "is_invalid_timestamp",
-                "is_missing_value",
-                "is_invalid_value",
-            ]
-        )
+    missing = set(REQUIRED_COLUMNS) - set(df.columns)
+    if missing:
+        raise ValueError(f"Отсутствуют колонки: {sorted(missing)}")
 
-    missing_columns = set(REQUIRED_COLUMNS) - set(df.columns)
-
-    if missing_columns:
-        raise ValueError(
-            "В телеметрии отсутствуют обязательные колонки: "
-            f"{sorted(missing_columns)}"
-        )
-
-    # Работаем с копией, чтобы не изменять исходную таблицу.
     result = df.copy()
 
-    initial_rows = len(result)
+    result["dt"] = _normalize_telemetry_datetime(result["dt"])
+    result["value"] = pd.to_numeric(result["value"], errors="coerce")
 
-    # --------------------------------------------------------
-    # 1. Оставляем только целевые сигналы.
-    # --------------------------------------------------------
+    result["is_invalid_timestamp"] = result["dt"].isna()
+    result["is_missing_value"] = result["value"].isna()
+    result["is_invalid_value"] = (
+        result["value"].notna()
+        & ~result["value"].map(lambda x: pd.notna(x))
+    )
 
-    result["alias"] = result["alias"].astype("string")
-
-    result = result[
+    result = result.loc[
         result["alias"].isin(TARGET_TAGS)
     ].copy()
 
-    if result.empty:
-        logger.warning(
-            "После фильтрации не осталось целевых сигналов."
-        )
-        return result
-
-    # --------------------------------------------------------
-    # 2. Проверяем временные метки.
-    # --------------------------------------------------------
-
-    result["dt"] = _normalize_telemetry_datetime(
-        result["dt"]
-    )
-
-    result["is_invalid_timestamp"] = (
-        result["dt"].isna()
-    )
-
-    invalid_timestamps = int(
-        result["is_invalid_timestamp"].sum()
-    )
-
-    # --------------------------------------------------------
-    # 3. Преобразуем значения измерений в числа.
-    # --------------------------------------------------------
-
-    original_value = result["value"]
-
-    numeric_value = pd.to_numeric(
-        original_value,
-        errors="coerce",
-    )
-
-    result["is_missing_value"] = (
-        original_value.isna()
-    )
-
-    result["is_invalid_value"] = (
-        original_value.notna()
-        & numeric_value.isna()
-    )
-
-    result["value"] = numeric_value
-
-    # --------------------------------------------------------
-    # 4. Выявляем дубликаты.
-    # --------------------------------------------------------
-
-    # Дубликатом считаем повторное измерение одного и того
-    # же тега одного устройства в одну временную метку.
-    #
-    # Все строки сохраняются.
-
-    duplicate_subset = [
-        "device_id",
-        "alias",
-        "dt",
-    ]
-
     result["is_duplicate"] = result.duplicated(
-        subset=duplicate_subset,
-        keep=False,
+        subset=["device_id", "alias", "dt"],
+        keep="first",
     )
-
-    duplicate_rows = int(
-        result["is_duplicate"].sum()
-    )
-
-    # --------------------------------------------------------
-    # 5. Сортируем данные.
-    # --------------------------------------------------------
 
     result = result.sort_values(
         ["dt", "device_id", "alias"],
         kind="stable",
-        na_position="last",
-        ignore_index=True,
-    )
-
-    # --------------------------------------------------------
-    # 6. Итоговая статистика.
-    # --------------------------------------------------------
+    ).reset_index(drop=True)
 
     logger.info(
-        f"Предобработка скважины {well_id} завершена."
-    )
-
-    logger.info(
-        f"Строк до обработки: {initial_rows:,}"
-    )
-
-    logger.info(
-        f"Строк после фильтрации: {len(result):,}"
-    )
-
-    logger.info(
-        f"Количество тегов: {result['alias'].nunique()}"
-    )
-
-    logger.info(
-        f"Уникальных устройств: "
-        f"{result['device_id'].nunique(dropna=True)}"
-    )
-
-    logger.info(
-        f"Дубликатов: {duplicate_rows:,}"
-    )
-
-    logger.info(
-        f"Некорректных временных меток: "
-        f"{invalid_timestamps:,}"
-    )
-
-    logger.info(
-        f"Пропущенных значений: "
-        f"{int(result['is_missing_value'].sum()):,}"
-    )
-
-    logger.info(
-        f"Некорректных числовых значений: "
-        f"{int(result['is_invalid_value'].sum()):,}"
+        "Скважина %s: предобработка завершена, строк: %d",
+        well_id,
+        len(result),
     )
 
     return result
 
 
-# Совместимость со старым именем функции,
-# если оно используется в других модулях.
-def preprocess_data(
-    df: pd.DataFrame,
-    well_id: str = "unknown",
-) -> pd.DataFrame:
+def preprocess_data(df, well_id="unknown"):
     return preprocess_telemetry(df, well_id)
