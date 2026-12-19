@@ -1,309 +1,293 @@
 
-"""
-Обнаружение остановок УЭЦН по телеметрии UNITEK.
-
-Основные признаки:
-- частота и нагрузка — определение рабочего состояния;
-- ток двигателя — подтверждение остановки;
-- давление и вибрация — параллельный анализ дополнительных признаков.
-
-Зависание датчиков, при котором значения продолжают поступать,
-но не меняются, в детекции остановок не используется.
-"""
+from __future__ import annotations
 
 import logging
 
 import numpy as np
 import pandas as pd
 
-from config import (
-    WORKING_FREQ_MIN,
-    ANCHOR_FREQ_THRESHOLD,
-    ANCHOR_LOAD_THRESHOLD,
-    USE_CURRENT_CONFIRMATION,
-    USE_PRESSURE_CONFIRMATION,
-    ANALYZE_VIBRATION,
-)
-from utils import setup_logger
+logger = logging.getLogger(__name__)
 
+REQUIRED_COLUMNS = {"alias", "value", "dt"}
 
-# Коды тегов UNITEK
-TAGS = {
-    "frequency": ["4x010D"],
-    "load": ["4x0109"],
-    "current": ["4x010E", "4x0105", "4x0106", "4x0107"],
-    "pressure": ["4x0129"],
-    "vibration": ["4x011C", "4x011D", "4x0128", "4x0127", "4x0122"],
+# Основные признаки. Каждый обрабатывается отдельно.
+PRIMARY_TAGS = {
+    "load": ["4x0109 Ped_load"],
+    "frequency": [
+        "4x010D F_out",
+        "4x0114 F_turbine",
+    ],
+    "power": [
+        "4x0116 P_out_active",
+        "4x012D Input_active_power",
+        "4x012F Input_full_power",
+    ],
 }
 
+# Дополнительные признаки для независимой проверки.
+CONFIRMATION_TAGS = {
+    "current": [
+        "4x010E I_out_fc",
+        "4x0105 Ia",
+        "4x0106 Ib",
+        "4x0107 Ic",
+    ],
+    "pressure": [
+        "4x0129 Pump_intake_pressure_kgs",
+        "4x0610 Bottomhole pressure",
+        "4x0602 Current pump head",
+    ],
+    "vibration": [
+        "4x011C Vibration_X",
+        "4x011D Vibration_Y",
+        "4x0122 Vibration_XYZ",
+        "4x0127 Vibration_XY",
+        "4x0128 Vibration_Z",
+    ],
+}
 
-def _find_tag(alias, codes):
-    """Проверяет, относится ли название тега к нужной группе."""
-    alias = str(alias).strip().lower()
-    return any(code.lower() in alias for code in codes)
+# Максимальный возраст последнего измерения для его использования.
+SIGNAL_TOLERANCE_SEC = 60
 
 
-def _prepare_data(df):
-    """Подготавливает телеметрию к анализу."""
-    required = {"dt", "alias", "value"}
-    missing = required - set(df.columns)
+def _prepare_signal(
+    df: pd.DataFrame,
+    alias: str,
+    name: str,
+) -> pd.DataFrame:
+    part = df.loc[
+        df["alias"].eq(alias),
+        ["dt", "value"],
+    ].copy()
 
-    if missing:
-        raise ValueError(
-            f"В телеметрии отсутствуют обязательные столбцы: {missing}"
+    if part.empty:
+        return pd.DataFrame(
+            columns=["dt", name, f"{name}_source_dt"]
         )
 
-    data = df[["dt", "alias", "value"]].copy()
-
-    data["dt"] = pd.to_datetime(
-        data["dt"],
-        errors="coerce",
-        format="mixed",
+    part["dt"] = pd.to_datetime(
+        part["dt"], utc=True, errors="coerce"
     )
-    data["value"] = pd.to_numeric(data["value"], errors="coerce")
-
-    data = data.dropna(subset=["dt", "alias", "value"])
-
-    if data.empty:
-        return data
-
-    data["alias"] = data["alias"].astype(str).str.strip()
-
-    return data.sort_values("dt").reset_index(drop=True)
-
-
-def _build_timeline(data):
-    """
-    Формирует временную таблицу показателей.
-
-    Если несколько измерений одного тега имеют одинаковое время,
-    для временной таблицы используется их медиана.
-    Исходные данные при этом не изменяются.
-    """
-    if data.empty:
-        return pd.DataFrame()
-
-    groups = {
-        name: data[
-            data["alias"].apply(
-                lambda alias: _find_tag(alias, codes)
-            )
-        ]
-        for name, codes in TAGS.items()
-    }
-
-    frames = []
-
-    for name, group in groups.items():
-        if group.empty:
-            continue
-
-        values = (
-            group.groupby("dt", as_index=False)["value"]
-            .median()
-            .rename(columns={"value": name})
-        )
-        frames.append(values)
-
-    if not frames:
-        return pd.DataFrame()
-
-    timeline = frames[0]
-
-    for frame in frames[1:]:
-        timeline = timeline.merge(frame, on="dt", how="outer")
-
-    return timeline.sort_values("dt").reset_index(drop=True)
-
-
-def _estimate_working_state(timeline):
-    """Определяет вероятное рабочее состояние по частоте и нагрузке."""
-    result = timeline.copy()
-
-    frequency = result.get(
-        "frequency",
-        pd.Series(np.nan, index=result.index),
-    )
-    load = result.get(
-        "load",
-        pd.Series(np.nan, index=result.index),
+    part["value"] = pd.to_numeric(
+        part["value"], errors="coerce"
     )
 
-    frequency_working = frequency >= WORKING_FREQ_MIN
-    load_working = load >= ANCHOR_LOAD_THRESHOLD
+    part = part.dropna(subset=["dt", "value"])
+    part = part.sort_values("dt")
+    part = part.drop_duplicates("dt", keep="last")
 
-    frequency_available = frequency.notna()
-    load_available = load.notna()
-
-    result["working_evidence"] = (
-        frequency_working.astype(int)
-        + load_working.astype(int)
+    part = part.rename(
+        columns={
+            "dt": f"{name}_source_dt",
+            "value": name,
+        }
     )
 
-    result["working_state"] = "unknown"
-
-    both_available = frequency_available & load_available
-
-    result.loc[
-        both_available & frequency_working & load_working,
-        "working_state",
-    ] = "working"
-
-    result.loc[
-        both_available & ~frequency_working & ~load_working,
-        "working_state",
-    ] = "not_working"
-
-    result.loc[
-        both_available
-        & (frequency_working != load_working),
-        "working_state",
-    ] = "uncertain"
-
-    # Если доступен только один из двух показателей,
-    # используем его только как предварительную оценку.
-    only_frequency = frequency_available & ~load_available
-    only_load = load_available & ~frequency_available
-
-    result.loc[
-        only_frequency & frequency_working,
-        "working_state",
-    ] = "uncertain"
-
-    result.loc[
-        only_load & load_working,
-        "working_state",
-    ] = "uncertain"
-
-    return result
+    return part
 
 
-def _analyze_confirmation_signals(timeline):
-    """
-    Анализирует ток, давление и вибрацию.
-
-    Ток используется для подтверждения остановки.
-    Давление и вибрация сохраняются как отдельные признаки
-    для последующего сравнения на реальных данных.
-    """
-    result = timeline.copy()
-
-    if "current" in result.columns:
-        working_current = result.loc[
-            result["working_state"] == "working",
-            "current",
-        ].dropna()
-
-        if not working_current.empty:
-            current_baseline = working_current.median()
-
-            result["current_relative"] = (
-                result["current"] / current_baseline
-                if current_baseline > 0
-                else np.nan
-            )
-
-            result["current_drop"] = (
-                result["current_relative"] <= 0.1
-            )
-        else:
-            result["current_relative"] = np.nan
-            result["current_drop"] = False
-    else:
-        result["current_relative"] = np.nan
-        result["current_drop"] = False
-
-    # Давление анализируется отдельно, без заранее заданного порога.
-    if "pressure" in result.columns:
-        result["pressure_available"] = result["pressure"].notna()
-    else:
-        result["pressure_available"] = False
-
-    # Вибрация анализируется отдельно, без заранее заданного порога.
-    vibration_columns = [
-        column
-        for column in ["vibration"]
-        if column in result.columns
-    ]
-
-    if vibration_columns:
-        result["vibration_available"] = (
-            result[vibration_columns].notna().any(axis=1)
-        )
-    else:
-        result["vibration_available"] = False
-
-    return result
-
-
-def _detect_stop_candidates(timeline):
-    """Выделяет кандидаты на остановку и неопределённые интервалы."""
-    result = timeline.copy()
-
-    result["stop_candidate"] = False
-    result["stop_status"] = "unknown"
-
-    not_working = result["working_state"] == "not_working"
-    working = result["working_state"] == "working"
-
-    if USE_CURRENT_CONFIRMATION:
-        confirmed = not_working & result["current_drop"]
-        result.loc[confirmed, "stop_candidate"] = True
-        result.loc[confirmed, "stop_status"] = "confirmed_by_current"
-    else:
-        result.loc[not_working, "stop_status"] = "candidate"
-
-    # При отсутствии подтверждения током не объявляем остановку.
-    uncertain = (
-        not_working
-        & ~result["current_drop"]
-    )
-
-    result.loc[uncertain, "stop_status"] = "uncertain"
-
-    result.loc[working, "stop_status"] = "working"
-
-    # Давление и вибрация пока не меняют итоговый статус.
-    # Их сравнительная информативность будет оценена отдельно.
-
-    return result
-
-
-def detect_stops(df, well_id="unknown"):
-    """
-    Основная функция обнаружения остановок.
-
-    Возвращает временную таблицу с оценкой состояния оборудования
-    и признаками, необходимыми для дальнейшего анализа.
-    """
-    logger = setup_logger(well_id, name="detector")
-
-    try:
-        data = _prepare_data(df)
-
-        if data.empty:
-            logger.warning("Нет пригодных данных для детекции.")
-            return pd.DataFrame()
-
-        timeline = _build_timeline(data)
-
-        if timeline.empty:
-            logger.warning("Не удалось сформировать временную таблицу.")
-            return pd.DataFrame()
-
-        timeline = _estimate_working_state(timeline)
-        timeline = _analyze_confirmation_signals(timeline)
-        timeline = _detect_stop_candidates(timeline)
-
-        logger.info(
-            "Анализ завершён. Всего временных точек: %s; "
-            "кандидатов на остановку: %s.",
-            len(timeline),
-            int(timeline["stop_candidate"].sum()),
-        )
-
+def _add_signal(
+    timeline: pd.DataFrame,
+    signal: pd.DataFrame,
+    name: str,
+) -> pd.DataFrame:
+    if signal.empty:
+        timeline[name] = np.nan
+        timeline[f"{name}_source_dt"] = pd.NaT
+        timeline[f"{name}_available"] = False
+        timeline[f"{name}_age_sec"] = np.nan
         return timeline
 
-    except Exception:
-        logger.exception("Ошибка при обнаружении остановок.")
-        raise
+    result = pd.merge_asof(
+        timeline.sort_values("dt"),
+        signal.sort_values(f"{name}_source_dt"),
+        left_on="dt",
+        right_on=f"{name}_source_dt",
+        direction="backward",
+        tolerance=pd.Timedelta(
+            seconds=SIGNAL_TOLERANCE_SEC
+        ),
+    )
+
+    result[f"{name}_age_sec"] = (
+        result["dt"] - result[f"{name}_source_dt"]
+    ).dt.total_seconds()
+
+    result[f"{name}_available"] = (
+        result[f"{name}_age_sec"].notna()
+        & (
+            result[f"{name}_age_sec"]
+            <= SIGNAL_TOLERANCE_SEC
+        )
+    )
+
+    return result
+
+
+def _get_all_aliases() -> dict[str, str]:
+    result = {}
+
+    for category, aliases in PRIMARY_TAGS.items():
+        for index, alias in enumerate(aliases, start=1):
+            result[f"{category}_{index}"] = alias
+
+    for category, aliases in CONFIRMATION_TAGS.items():
+        for index, alias in enumerate(aliases, start=1):
+            result[f"{category}_{index}"] = alias
+
+    return result
+
+
+def detect_stops(
+    df: pd.DataFrame,
+    well_id: str | int | None = None,
+) -> pd.DataFrame:
+    """
+    Формирует временную шкалу признаков для исследования остановок.
+
+    Не назначает остановку только по отсутствию данных.
+    Не интерполирует значения и не заполняет пропуски.
+    Не объединяет разные датчики в один сигнал.
+    """
+
+    missing = REQUIRED_COLUMNS - set(df.columns)
+    if missing:
+        raise ValueError(
+            f"Отсутствуют обязательные колонки: {sorted(missing)}"
+        )
+
+    if df.empty:
+        logger.warning("Скважина %s: нет данных", well_id)
+        return pd.DataFrame()
+
+    data = df.copy()
+
+    data["dt"] = pd.to_datetime(
+        data["dt"], utc=True, errors="coerce"
+    )
+    data["value"] = pd.to_numeric(
+        data["value"], errors="coerce"
+    )
+
+    data = data.dropna(subset=["dt", "alias"])
+
+    if data.empty:
+        return pd.DataFrame()
+
+    # Временная шкала строится по фактическим моментам измерений.
+    timeline = (
+        data[["dt"]]
+        .drop_duplicates()
+        .sort_values("dt")
+        .reset_index(drop=True)
+    )
+
+    aliases = _get_all_aliases()
+    present_aliases = set(data["alias"].unique())
+
+    for name, alias in aliases.items():
+        signal = _prepare_signal(data, alias, name)
+        timeline = _add_signal(timeline, signal, name)
+
+    # Доступность категорий основных признаков.
+    for category in PRIMARY_TAGS:
+        columns = [
+            f"{category}_{i}_available"
+            for i in range(1, len(PRIMARY_TAGS[category]) + 1)
+        ]
+
+        timeline[f"{category}_available"] = (
+            timeline[columns].any(axis=1)
+        )
+
+    # Доступность дополнительных признаков.
+    for category in CONFIRMATION_TAGS:
+        columns = [
+            f"{category}_{i}_available"
+            for i in range(
+                1, len(CONFIRMATION_TAGS[category]) + 1
+            )
+        ]
+
+        timeline[f"{category}_available"] = (
+            timeline[columns].any(axis=1)
+        )
+
+    # Сколько основных категорий доступно в каждый момент.
+    primary_columns = [
+        f"{category}_available"
+        for category in PRIMARY_TAGS
+    ]
+
+    timeline["primary_signal_count"] = (
+        timeline[primary_columns].sum(axis=1)
+    )
+
+    # Сколько дополнительных категорий доступно.
+    confirmation_columns = [
+        f"{category}_available"
+        for category in CONFIRMATION_TAGS
+    ]
+
+    timeline["confirmation_signal_count"] = (
+        timeline[confirmation_columns].sum(axis=1)
+    )
+
+    # Доступность конкретных исходных тегов для каждой скважины.
+    for name, alias in aliases.items():
+        timeline[f"{name}_tag_exists"] = (
+            alias in present_aliases
+        )
+
+    # Пока не присваиваем рабочее/нерабочее состояние:
+    # для этого необходимо экспериментально определить пороги.
+    timeline["state"] = "unknown"
+
+    timeline.loc[
+        timeline["primary_signal_count"] > 0,
+        "state",
+    ] = "candidate_analysis"
+
+    timeline.loc[
+        timeline["primary_signal_count"].eq(0),
+        "state",
+    ] = "insufficient_primary_data"
+
+    timeline["well_id"] = (
+        str(well_id) if well_id is not None else None
+    )
+
+    logger.info(
+        "Скважина %s: сформирована временная шкала, строк: %d",
+        well_id,
+        len(timeline),
+    )
+
+    logger.info(
+        "Доступные основные признаки: %s",
+        {
+            category: bool(
+                timeline[f"{category}_available"].any()
+            )
+            for category in PRIMARY_TAGS
+        },
+    )
+
+    logger.info(
+        "Доступные подтверждающие признаки: %s",
+        {
+            category: bool(
+                timeline[f"{category}_available"].any()
+            )
+            for category in CONFIRMATION_TAGS
+        },
+    )
+
+    return timeline.reset_index(drop=True)
+
+
+def detect_equipment_state(
+    df: pd.DataFrame,
+    well_id: str | int | None = None,
+) -> pd.DataFrame:
+    return detect_stops(df, well_id)

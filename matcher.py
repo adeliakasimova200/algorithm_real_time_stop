@@ -1,14 +1,5 @@
-"""Сопоставление с событиями АРМИТС."""
 
-"""
-Сопоставление остановок UNITEK с событиями АРМИТС.
-
-Для каждой записи АРМИТС ищутся все остановки UNITEK
-в заданном временном окне.
-
-Сопоставление один к одному не применяется.
-Исходные записи обоих источников сохраняются.
-"""
+from __future__ import annotations
 
 import logging
 
@@ -18,18 +9,15 @@ from config import MATCH_WINDOW_HOURS, OP_COL_STOP
 from utils import setup_logger
 
 
-def _prepare_unitek_stops(df):
-    """Подготавливает таблицу остановок UNITEK."""
+def _prepare_unitek_stops(df: pd.DataFrame) -> pd.DataFrame:
+    """Подготавливает события UNITEK, сохраняя исходные столбцы."""
+
     if df is None or df.empty:
         return pd.DataFrame()
 
-    required = {"stop_start"}
-    missing = required - set(df.columns)
-
-    if missing:
+    if "stop_start" not in df.columns:
         raise ValueError(
-            f"В таблице UNITEK отсутствуют столбцы: {missing}. "
-            "Ожидается столбец stop_start."
+            "В таблице UNITEK отсутствует stop_start."
         )
 
     result = df.copy()
@@ -37,185 +25,215 @@ def _prepare_unitek_stops(df):
     result["stop_start"] = pd.to_datetime(
         result["stop_start"],
         errors="coerce",
-        format="mixed",
+        utc=True,
     )
 
     invalid = result["stop_start"].isna()
 
     if invalid.any():
         logging.warning(
-            "Исключено остановок UNITEK с некорректным временем: %s",
+            "UNITEK: исключено некорректных дат: %d",
             int(invalid.sum()),
         )
 
     result = result.loc[~invalid].copy()
-    result = result.sort_values("stop_start").reset_index(drop=True)
 
-    # Сохраняем исходный номер строки для идентификации события,
-    # если отдельного ID в таблице пока нет.
-    result["unitek_row_id"] = range(len(result))
+    if "unitek_row_id" not in result.columns:
+        result["unitek_row_id"] = range(len(result))
 
-    return result
+    return result.sort_values("stop_start").reset_index(drop=True)
 
 
-def _prepare_operator_events(df):
-    """Подготавливает исходные записи АРМИТС."""
+def _prepare_operator_events(df: pd.DataFrame) -> pd.DataFrame:
+    """
+    Подготавливает АРМИТС.
+
+    Исходные даты остаются строками.
+    Часовой пояс не предполагается и не преобразуется.
+    """
+
     if df is None or df.empty:
         return pd.DataFrame()
 
     if OP_COL_STOP not in df.columns:
         raise ValueError(
-            f"В таблице АРМИТС отсутствует столбец "
-            f"'{OP_COL_STOP}'. Доступные столбцы: {list(df.columns)}"
+            f"В АРМИТС отсутствует столбец {OP_COL_STOP!r}. "
+            f"Доступные столбцы: {list(df.columns)}"
         )
 
     result = df.copy()
 
-    result[OP_COL_STOP] = pd.to_datetime(
-        result[OP_COL_STOP],
-        errors="coerce",
-        format="mixed",
+    if "operator_row_id" not in result.columns:
+        result["operator_row_id"] = range(len(result))
+
+    # Сохраняем исходное значение даты без преобразования.
+    result["operator_stop_time_raw"] = (
+        result[OP_COL_STOP].astype("string")
     )
 
-    invalid = result[OP_COL_STOP].isna()
+    return result.reset_index(drop=True)
 
-    if invalid.any():
-        logging.warning(
-            "Исключено записей АРМИТС с некорректной датой: %s",
-            int(invalid.sum()),
-        )
 
-    result = result.loc[~invalid].copy()
-    result = result.reset_index(drop=True)
-
-    # Временный технический идентификатор строки.
-    # Он не заменяет настоящий ID события АРМИТС.
-    result["operator_row_id"] = range(len(result))
-
+def _empty_match_columns(result: pd.DataFrame) -> pd.DataFrame:
+    result["unitek_row_id"] = pd.NA
+    result["unitek_stop_start"] = pd.NaT
+    result["time_difference_hours"] = pd.NA
+    result["match_status"] = "no_match"
     return result
 
 
 def match_events(
-    unitek_stops,
-    operator_events,
-    well_id="unknown",
-):
+    unitek_stops: pd.DataFrame,
+    operator_events: pd.DataFrame,
+    well_id: str | int = "unknown",
+    timezone_verified: bool = False,
+) -> pd.DataFrame:
     """
-    Сопоставляет остановки UNITEK с событиями АРМИТС.
+    Сопоставляет события UNITEK и АРМИТС.
 
-    Для каждой записи АРМИТС ищутся все остановки UNITEK
+    Для каждой записи АРМИТС ищутся все события UNITEK
     в окне ± MATCH_WINDOW_HOURS.
 
-    Возвращает таблицу:
-    - одна строка на каждую подходящую пару;
-    - если совпадений нет, запись АРМИТС всё равно сохраняется;
-    - исходные столбцы обоих источников не удаляются.
+    По умолчанию сопоставление заблокировано до подтверждения
+    часового пояса АРМИТС.
 
-    Временные зоны не преобразуются автоматически.
-    При несовместимых форматах времени функция выдаст ошибку.
+    Важно: timezone_verified=True разрешается передавать
+    только после документального подтверждения временной зоны.
     """
+
     logger = setup_logger(well_id, name="matcher")
 
     stops = _prepare_unitek_stops(unitek_stops)
     events = _prepare_operator_events(operator_events)
 
     if events.empty:
-        logger.warning("Нет пригодных записей АРМИТС для сопоставления.")
+        logger.warning("Нет записей АРМИТС.")
         return pd.DataFrame()
 
-    if stops.empty:
-        logger.warning(
-            "Нет пригодных остановок UNITEK. "
-            "Возвращаются записи АРМИТС без сопоставлений."
-        )
+    if not timezone_verified:
+        result = _empty_match_columns(events)
+        result["match_status"] = "timezone_unverified"
 
-        result = events.copy()
-        result["unitek_row_id"] = pd.NA
-        result["unitek_stop_start"] = pd.NaT
-        result["time_difference_hours"] = pd.NA
-        result["match_status"] = "no_unitek_stops"
+        logger.warning(
+            "Сопоставление не выполнено: часовой пояс АРМИТС "
+            "не подтверждён. Записей: %d",
+            len(events),
+        )
 
         return result
 
-    # Проверяем совместимость временных меток.
-    operator_time = events[OP_COL_STOP]
-    unitek_time = stops["stop_start"]
-
-    try:
-        window = pd.Timedelta(hours=MATCH_WINDOW_HOURS)
-
-        # Сравнение временных меток также выявляет
-        # несовместимость timezone-aware и timezone-naive дат.
-        _ = operator_time.iloc[0] - unitek_time.iloc[0]
-
-    except (TypeError, ValueError) as exc:
-        raise ValueError(
-            "Временные метки АРМИТС и UNITEK имеют "
-            "несовместимые форматы или часовые пояса. "
-            "Необходимо проверить их до сопоставления."
-        ) from exc
-
-    # Полное сочетание событий двух источников.
-    # Это позволяет найти несколько остановок UNITEK
-    # для одной записи АРМИТС.
-    operator_part = events.assign(_join_key=1)
-    unitek_part = stops.assign(_join_key=1)
-
-    pairs = operator_part.merge(
-        unitek_part,
-        on="_join_key",
-        how="left",
-        suffixes=("_operator", "_unitek"),
+    # После подтверждения часового пояса даты АРМИТС
+    # интерпретируются как UTC только при явном подтверждении,
+    # что исходные значения действительно заданы в UTC.
+    operator_times = pd.to_datetime(
+        events[OP_COL_STOP],
+        errors="coerce",
+        utc=True,
     )
 
-    pairs = pairs.drop(columns=["_join_key"])
+    invalid = operator_times.isna()
 
-    # Разница: время остановки UNITEK минус время АРМИТС.
-    pairs["time_difference_hours"] = (
-        pairs["stop_start"] - pairs[OP_COL_STOP]
-    ).dt.total_seconds() / 3600
+    events = events.loc[~invalid].copy()
+    events["_operator_time_utc"] = operator_times.loc[
+        ~invalid
+    ].values
 
-    # Оставляем все пары в заданном окне.
-    matched = pairs[
-        pairs["time_difference_hours"].abs()
-        <= MATCH_WINDOW_HOURS
-    ].copy()
+    if events.empty:
+        logger.warning("Нет корректных дат АРМИТС.")
+        return _empty_match_columns(events)
 
-    # Отдельно сохраняем записи АРМИТС без найденных остановок.
-    matched_operator_ids = set(matched["operator_row_id"].dropna())
+    if stops.empty:
+        result = _empty_match_columns(events)
+        result["match_status"] = "no_unitek_stops"
+        return result
 
-    unmatched = events[
-        ~events["operator_row_id"].isin(matched_operator_ids)
-    ].copy()
+    window = pd.Timedelta(hours=MATCH_WINDOW_HOURS)
 
-    if not unmatched.empty:
-        for column in stops.columns:
-            if column not in unmatched.columns:
-                unmatched[column] = pd.NA
+    # Сортировка для поиска диапазонов без декартова соединения.
+    stops = stops.sort_values("stop_start").reset_index(drop=True)
 
-        unmatched["time_difference_hours"] = pd.NA
-        unmatched["match_status"] = "no_match"
+    stop_times = stops["stop_start"]
 
-    if not matched.empty:
-        matched["match_status"] = "matched"
+    records = []
 
-    result = pd.concat(
-        [matched, unmatched],
-        ignore_index=True,
-        sort=False,
+    for _, operator_row in events.iterrows():
+        operator_time = operator_row["_operator_time_utc"]
+
+        left = operator_time - window
+        right = operator_time + window
+
+        start_idx = stop_times.searchsorted(left, side="left")
+        end_idx = stop_times.searchsorted(right, side="right")
+
+        candidates = stops.iloc[start_idx:end_idx]
+
+        if candidates.empty:
+            record = operator_row.to_dict()
+            record.update({
+                "unitek_row_id": pd.NA,
+                "unitek_stop_start": pd.NaT,
+                "time_difference_hours": pd.NA,
+                "match_status": "no_match",
+            })
+            records.append(record)
+            continue
+
+        for _, stop_row in candidates.iterrows():
+            record = operator_row.to_dict()
+            record.update(stop_row.to_dict())
+
+            difference = (
+                stop_row["stop_start"] - operator_time
+            ).total_seconds() / 3600
+
+            record["unitek_stop_start"] = stop_row["stop_start"]
+            record["time_difference_hours"] = difference
+            record["match_status"] = "matched"
+
+            records.append(record)
+
+    result = pd.DataFrame(records)
+
+    result = result.drop(
+        columns=["_operator_time_utc"],
+        errors="ignore",
     )
 
     result = result.sort_values(
-        ["operator_row_id", "stop_start"],
+        ["operator_row_id", "unitek_stop_start"],
         na_position="last",
     ).reset_index(drop=True)
 
+    matched_count = int(
+        result["match_status"].eq("matched").sum()
+    )
+
+    unmatched_count = int(
+        result["match_status"].eq("no_match").sum()
+    )
+
     logger.info(
-        "Сопоставление завершено. Записей АРМИТС: %s; "
-        "найдено пар: %s; записей без совпадений: %s.",
+        "Сопоставление завершено. АРМИТС: %d; "
+        "совпадений: %d; без совпадений: %d.",
         len(events),
-        len(matched),
-        len(unmatched),
+        matched_count,
+        unmatched_count,
     )
 
     return result
+
+
+def match_stops_with_operator(
+    unitek_stops: pd.DataFrame,
+    operator_events: pd.DataFrame,
+    well_id: str | int = "unknown",
+    timezone_verified: bool = False,
+) -> pd.DataFrame:
+    """Совместимость с альтернативным названием функции."""
+
+    return match_events(
+        unitek_stops,
+        operator_events,
+        well_id,
+        timezone_verified,
+    )

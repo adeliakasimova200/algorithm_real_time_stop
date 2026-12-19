@@ -1,22 +1,211 @@
 
 """
-Оценка качества сигналов телеметрии UNITEK.
+Оценка качества сигналов UNITEK.
 
-Проверяются:
-- наличие тегов;
-- пропуски и интервалы между измерениями;
-- постоянные значения;
-- выбросы;
-- основные статистические характеристики.
+Для каждого датчика отдельно рассчитываются:
+- количество измерений;
+- количество пропусков;
+- доля некорректных значений;
+- частота измерений;
+- медианный интервал;
+- максимальный интервал;
+- количество больших разрывов;
+- доля повторяющихся значений;
+- статистика распределения;
+- количество дубликатов.
 
-Результат — отдельная строка для каждого тега.
+Постоянные значения не интерпретируются как отказ датчика.
 """
 
 import numpy as np
 import pandas as pd
 
-from config import TARGET_TAGS
+from config import (
+    GAP_THRESHOLD_FACTOR,
+    GAP_THRESHOLD_MIN,
+    GAP_THRESHOLD_MAX,
+    GAP_ESTIMATION_MIN_SAMPLES,
+)
 from utils import setup_logger
+
+
+def _empty_quality_report() -> pd.DataFrame:
+    return pd.DataFrame()
+
+
+def _calculate_tag_quality(
+    group: pd.DataFrame,
+    well_id: str,
+    tag: str,
+) -> dict:
+    """Рассчитывает показатели качества одного тега."""
+
+    group = group.sort_values("dt")
+
+    values = pd.to_numeric(
+        group["value"],
+        errors="coerce",
+    )
+
+    valid_values = values.dropna()
+
+    timestamps = (
+        group.loc[group["dt"].notna(), "dt"]
+        .drop_duplicates()
+        .sort_values()
+    )
+
+    intervals = (
+        timestamps.diff()
+        .dt.total_seconds()
+        .dropna()
+    )
+
+    intervals = intervals[intervals > 0]
+
+    measurement_count = len(group)
+    valid_count = len(valid_values)
+
+    missing_count = int(values.isna().sum())
+
+    duplicate_count = (
+        int(group["is_duplicate"].sum())
+        if "is_duplicate" in group.columns
+        else 0
+    )
+
+    invalid_timestamp_count = (
+        int(group["is_invalid_timestamp"].sum())
+        if "is_invalid_timestamp" in group.columns
+        else int(group["dt"].isna().sum())
+    )
+
+    if len(intervals) >= GAP_ESTIMATION_MIN_SAMPLES:
+        median_interval = float(intervals.median())
+
+        gap_threshold = min(
+            GAP_THRESHOLD_MAX,
+            max(
+                GAP_THRESHOLD_MIN,
+                median_interval * GAP_THRESHOLD_FACTOR,
+            ),
+        )
+
+        large_gaps = intervals[
+            intervals > gap_threshold
+        ]
+
+        max_gap = float(intervals.max())
+
+        large_gap_count = len(large_gaps)
+
+        large_gap_duration = float(
+            (large_gaps - median_interval).sum()
+        )
+
+    elif len(intervals) > 0:
+        median_interval = float(intervals.median())
+        max_gap = float(intervals.max())
+
+        gap_threshold = np.nan
+        large_gap_count = np.nan
+        large_gap_duration = np.nan
+
+    else:
+        median_interval = np.nan
+        max_gap = np.nan
+        gap_threshold = np.nan
+        large_gap_count = np.nan
+        large_gap_duration = np.nan
+
+    # Доля наиболее часто встречающегося значения.
+    # Это справочный показатель, а не критерий отказа.
+    if valid_count:
+        value_counts = valid_values.value_counts(
+            dropna=True
+        )
+
+        constant_ratio_pct = (
+            float(value_counts.iloc[0] / valid_count * 100)
+        )
+
+    else:
+        constant_ratio_pct = np.nan
+
+    if valid_count:
+        minimum = float(valid_values.min())
+        maximum = float(valid_values.max())
+        mean = float(valid_values.mean())
+        median = float(valid_values.median())
+        std = float(valid_values.std())
+        q25 = float(valid_values.quantile(0.25))
+        q75 = float(valid_values.quantile(0.75))
+
+        iqr = q75 - q25
+
+        lower_bound = q25 - 1.5 * iqr
+        upper_bound = q75 + 1.5 * iqr
+
+        outlier_count = int(
+            (
+                (valid_values < lower_bound)
+                | (valid_values > upper_bound)
+            ).sum()
+        )
+
+        outlier_ratio_pct = (
+            outlier_count / valid_count * 100
+        )
+
+    else:
+        minimum = np.nan
+        maximum = np.nan
+        mean = np.nan
+        median = np.nan
+        std = np.nan
+        q25 = np.nan
+        q75 = np.nan
+        outlier_count = 0
+        outlier_ratio_pct = np.nan
+
+    if len(timestamps):
+        start_time = timestamps.min()
+        end_time = timestamps.max()
+
+    else:
+        start_time = pd.NaT
+        end_time = pd.NaT
+
+    return {
+        "well_id": str(well_id),
+        "alias": tag,
+
+        "measurement_count": measurement_count,
+        "valid_count": valid_count,
+        "missing_count": missing_count,
+        "invalid_timestamp_count": invalid_timestamp_count,
+        "duplicate_count": duplicate_count,
+
+        "start_time": start_time,
+        "end_time": end_time,
+
+        "median_interval_sec": median_interval,
+        "max_interval_sec": max_gap,
+        "gap_threshold_sec": gap_threshold,
+        "large_gap_count": large_gap_count,
+        "large_gap_duration_sec": large_gap_duration,
+
+        "constant_ratio_pct": constant_ratio_pct,
+
+        "min": minimum,
+        "max": maximum,
+        "mean": mean,
+        "median": median,
+        "std": std,
+
+        "outlier_count": outlier_count,
+        "outlier_ratio_pct": outlier_ratio_pct,
+    }
 
 
 def analyze_signal_quality(
@@ -24,220 +213,109 @@ def analyze_signal_quality(
     well_id: str = "unknown",
 ) -> pd.DataFrame:
     """
-    Анализирует качество телеметрии по каждому тегу.
+    Анализирует качество каждого сигнала отдельно.
 
-    Ожидаемые столбцы:
-    dt, alias, value
-
-    Args:
-        df: Подготовленная или исходная телеметрия.
-        well_id: Идентификатор скважины.
-
-    Returns:
-        Таблица с показателями качества сигналов.
+    Принимает результат preprocess_telemetry().
     """
 
-    logger = setup_logger(well_id, "signal_quality")
+    logger = setup_logger(
+        str(well_id),
+        "signal_quality",
+    )
 
     if df is None or df.empty:
-        logger.warning("Нет данных для оценки качества сигналов.")
-        return pd.DataFrame()
+        logger.warning(
+            "Нет данных для анализа качества сигналов."
+        )
+        return _empty_quality_report()
 
-    required = {"dt", "alias", "value"}
+    required = {
+        "alias",
+        "value",
+        "dt",
+    }
+
     missing = required - set(df.columns)
 
     if missing:
         raise ValueError(
-            f"Для оценки качества отсутствуют столбцы: {sorted(missing)}"
+            f"Отсутствуют необходимые колонки: {sorted(missing)}"
         )
-
-    data = df[["dt", "alias", "value"]].copy()
-
-    data["dt"] = pd.to_datetime(
-        data["dt"],
-        errors="coerce",
-        format="mixed",
-    )
-
-    data["value"] = pd.to_numeric(
-        data["value"],
-        errors="coerce",
-    )
-
-    data = data.dropna(subset=["dt", "alias"])
-
-    if data.empty:
-        logger.warning("Нет корректных временных меток.")
-        return pd.DataFrame()
 
     results = []
 
-    for tag in TARGET_TAGS:
-        tag_data = data.loc[
-            data["alias"] == tag,
-            ["dt", "value"],
-        ].copy()
-
-        total_rows = len(tag_data)
-
-        if total_rows == 0:
-            results.append({
-                "alias": tag,
-                "status": "missing",
-                "points": 0,
-                "missing_values": None,
-                "constant_ratio_pct": None,
-                "outliers_pct": None,
-                "median_interval_min": None,
-                "max_gap_min": None,
-                "large_gaps": None,
-                "min": None,
-                "median": None,
-                "max": None,
-                "std": None,
-            })
-            continue
-
-        tag_data = tag_data.sort_values("dt")
-
-        values = tag_data["value"]
-        valid_values = values.dropna()
-
-        missing_values = int(values.isna().sum())
-
-        if valid_values.empty:
-            results.append({
-                "alias": tag,
-                "status": "no_valid_values",
-                "points": total_rows,
-                "missing_values": missing_values,
-                "constant_ratio_pct": None,
-                "outliers_pct": None,
-                "median_interval_min": None,
-                "max_gap_min": None,
-                "large_gaps": None,
-                "min": None,
-                "median": None,
-                "max": None,
-                "std": None,
-            })
-            continue
-
-        # ----------------------------------------------------
-        # Интервалы между измерениями
-        # ----------------------------------------------------
-
-        intervals = (
-            tag_data["dt"]
-            .drop_duplicates()
-            .sort_values()
-            .diff()
-            .dt.total_seconds()
-            .div(60)
-            .dropna()
-        )
-
-        median_interval = (
-            float(intervals.median())
-            if not intervals.empty
-            else None
-        )
-
-        max_gap = (
-            float(intervals.max())
-            if not intervals.empty
-            else None
-        )
-
-        large_gaps = None
-
-        if not intervals.empty and median_interval is not None:
-            if median_interval > 0:
-                gap_limit = max(5.0, median_interval * 3)
-                large_gaps = int((intervals > gap_limit).sum())
-
-        # ----------------------------------------------------
-        # Постоянные значения
-        # ----------------------------------------------------
-
-        value_counts = valid_values.value_counts(normalize=True)
-
-        constant_ratio = (
-            float(value_counts.iloc[0] * 100)
-            if not value_counts.empty
-            else None
-        )
-
-        # ----------------------------------------------------
-        # Выбросы по межквартильному размаху
-        # ----------------------------------------------------
-
-        q1 = valid_values.quantile(0.25)
-        q3 = valid_values.quantile(0.75)
-
-        iqr = q3 - q1
-
-        if iqr > 0:
-            lower_bound = q1 - 1.5 * iqr
-            upper_bound = q3 + 1.5 * iqr
-
-            outlier_count = int(
-                (
-                    (valid_values < lower_bound)
-                    | (valid_values > upper_bound)
-                ).sum()
+    for tag, group in df.groupby(
+        "alias",
+        sort=False,
+        observed=True,
+    ):
+        try:
+            report = _calculate_tag_quality(
+                group,
+                well_id,
+                tag,
             )
 
-            outliers_pct = (
-                outlier_count / len(valid_values) * 100
+            results.append(report)
+
+        except Exception:
+            logger.exception(
+                f"Ошибка анализа сигнала {tag}"
             )
-        else:
-            outliers_pct = 0.0
 
-        # ----------------------------------------------------
-        # Статистика
-        # ----------------------------------------------------
-
-        results.append({
-            "alias": tag,
-            "status": "available",
-            "points": total_rows,
-            "missing_values": missing_values,
-            "constant_ratio_pct": round(constant_ratio, 3),
-            "outliers_pct": round(outliers_pct, 3),
-            "median_interval_min": (
-                round(median_interval, 3)
-                if median_interval is not None
-                else None
-            ),
-            "max_gap_min": (
-                round(max_gap, 3)
-                if max_gap is not None
-                else None
-            ),
-            "large_gaps": large_gaps,
-            "min": float(valid_values.min()),
-            "median": float(valid_values.median()),
-            "max": float(valid_values.max()),
-            "std": float(valid_values.std())
-            if len(valid_values) > 1
-            else 0.0,
-        })
+    if not results:
+        logger.warning(
+            "Не удалось рассчитать показатели качества."
+        )
+        return _empty_quality_report()
 
     result = pd.DataFrame(results)
 
-    available_count = int(
-        (result["status"] == "available").sum()
-    )
-
-    missing_count = int(
-        (result["status"] == "missing").sum()
+    result = result.sort_values(
+        "alias",
+        ignore_index=True,
     )
 
     logger.info(
-        f"Оценка качества завершена. "
-        f"Доступно тегов: {available_count}; "
-        f"отсутствует тегов: {missing_count}."
+        f"Анализ качества скважины {well_id} завершён."
+    )
+
+    logger.info(
+        f"Проанализировано сигналов: {len(result)}"
+    )
+
+    logger.info(
+        f"Всего измерений: "
+        f"{result['measurement_count'].sum():,}"
+    )
+
+    logger.info(
+        f"Всего дубликатов: "
+        f"{result['duplicate_count'].sum():,}"
     )
 
     return result
+
+
+# Совместимость со старым названием функции.
+def calculate_signal_quality(
+    df: pd.DataFrame,
+    well_id: str = "unknown",
+) -> pd.DataFrame:
+    return analyze_signal_quality(df, well_id)
+
+
+def save_signal_quality(
+    quality_df: pd.DataFrame,
+    output_path,
+) -> None:
+    """Сохраняет отчёт о качестве сигналов."""
+
+    if quality_df is None or quality_df.empty:
+        return
+
+    quality_df.to_csv(
+        output_path,
+        index=False,
+        encoding="utf-8-sig",
+    )
