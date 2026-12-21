@@ -1,0 +1,17 @@
+{
+  "version": 1,
+  "notebook": "../../app_nb.py",
+  "written_at": "2026-12-21T18:16:24.651820+00:00",
+  "nodes": {
+    "410e52d81b04eca2033dadf221d4a0f4352ae28cff0d1de5c48e4118cf53924f": {
+      "process_well": [
+        "D_2h1cTrZzC8PNc43dOXtCZX5HzNSVSCZrmuCu8rt2Cn0"
+      ]
+    },
+    "fa7c7817cf71d5a76fd0935c5984aeeb3143d90c2d2b770ed7e7cd60c7168e13": {
+      "run_pipeline": [
+        "D_556m8pc8ZdwbzT183AMxbLlDKzD-e2LLeqsTBPhZ2zk"
+      ]
+    }
+  }
+}
